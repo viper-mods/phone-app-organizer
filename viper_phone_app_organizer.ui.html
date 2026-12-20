@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Phone App Organizer Settings</title>
+<style>
+  :root {
+    --bg: transparent;
+    --card: rgba(255, 255, 255, 0.045);
+    --border: rgba(255, 255, 255, 0.11);
+    --text: #f4f6fb;
+    --muted: #9aa3b5;
+    --accent: #4ecdc4;
+    --accent-soft: rgba(78, 205, 196, 0.14);
+    --ok: #46d39a;
+    --danger: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { padding: 14px 16px 20px; max-width: 720px; }
+  h1 { margin: 0 0 4px; font-size: 17px; font-weight: 650; }
+  .sub { margin: 0 0 14px; color: var(--muted); font-size: 12px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 14px;
+    margin-bottom: 12px;
+  }
+  .card h2 {
+    margin: 0 0 10px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .row:first-of-type { border-top: none; padding-top: 0; }
+  .label-col { flex: 1; }
+  .label-title { font-weight: 550; }
+  .label-desc { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  input[type="text"], textarea {
+    width: 100%;
+    background: rgba(15, 18, 28, 0.85);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    margin-top: 6px;
+  }
+  textarea { resize: vertical; min-height: 54px; }
+  .switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; cursor: pointer;
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 22px; transition: 0.18s;
+  }
+  .slider::before {
+    content: ""; position: absolute; height: 16px; width: 16px; left: 3px; top: 3px;
+    background: #fff; border-radius: 50%; transition: 0.18s;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(16px); }
+  .hint {
+    background: var(--accent-soft);
+    border: 1px solid rgba(78, 205, 196, 0.35);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-size: 12px;
+    color: var(--text);
+  }
+  .hint code {
+    background: rgba(0, 0, 0, 0.3);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11.5px;
+  }
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+  }
+  .status { font-size: 12px; color: var(--muted); }
+  .status.ok { color: var(--ok); }
+  .btn-row { display: flex; gap: 8px; }
+  button {
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #0b1817;
+  }
+  button.danger {
+    border-color: rgba(255, 107, 107, 0.4);
+    color: var(--danger);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Phone App Organizer</h1>
+  <p class="sub">Rearrange, hide, and auto-relocate colliding GTA VI phone home screen app icons (Panda Mart, Vice Hustle, Custom Radio, VISF, and more).</p>
+
+  <div class="card">
+    <h2>Collision Protection</h2>
+    <div class="row">
+      <div class="label-col">
+        <div class="label-title">Auto-Relocate Colliding Mod Apps</div>
+        <div class="label-desc">When two phone-app mods request the same home screen slot, automatically move the colliding app into the next free slot instead of overwriting.</div>
+      </div>
+      <label class="switch">
+        <input id="auto_relocate" type="checkbox" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Saved Layout Overrides</h2>
+    <div class="row" style="display:block;">
+      <div class="label-title">Custom App Order (optional)</div>
+      <div class="label-desc">Comma-separated hex app IDs or names (e.g. <code>0x5af9e133, PandaMartRoot, ViceHustleRoot</code>). Leave blank to use stock order + auto-relocation, or arrange live inside the in-game Mod Menu.</div>
+      <textarea id="custom_order" placeholder="Leave blank for stock order"></textarea>
+    </div>
+    <div class="row" style="display:block;">
+      <div class="label-title">Hidden Apps (optional)</div>
+      <div class="label-desc">Comma-separated hex app IDs or names to hide from the phone home screen.</div>
+      <input id="hidden_apps" type="text" placeholder="e.g. weather, browser" />
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>In-Game Controls</h2>
+    <div class="hint">
+      Open the <strong>Phone App Organizer</strong> Mod Menu using its auto-assigned key in the VIper Launcher <strong>Key Bindings</strong> tab. You can also optionally bind <code>move_up</code>, <code>move_down</code>, <code>toggle_hide</code>, and <code>reset_order</code> to reorganize whichever app is currently focused on your phone.
+    </div>
+  </div>
+
+  <div class="footer">
+    <span id="status" class="status">Ready</span>
+    <div class="btn-row">
+      <button id="btn_reset" class="danger" type="button">Reset Layout</button>
+      <button id="btn_save" class="primary" type="button">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const autoEl = document.getElementById('auto_relocate');
+  const orderEl = document.getElementById('custom_order');
+  const hiddenEl = document.getElementById('hidden_apps');
+  const statusEl = document.getElementById('status');
+  const saveBtn = document.getElementById('btn_save');
+  const resetBtn = document.getElementById('btn_reset');
+
+  let cachedCfg = {};
+
+  function setStatus(msg, ok) {
+    statusEl.textContent = msg;
+    statusEl.className = ok ? 'status ok' : 'status';
+  }
+
+  function parseBool(v, fallback) {
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (['true', '1', 'yes', 'on'].includes(s)) return true;
+      if (['false', '0', 'no', 'off'].includes(s)) return false;
+    }
+    return fallback;
+  }
+
+  function applyConfig(cfg) {
+    cachedCfg = cfg && typeof cfg === 'object' ? cfg : {};
+    const mod = cachedCfg.mod || {};
+    autoEl.checked = parseBool(mod.auto_relocate, true);
+    orderEl.value = typeof mod.custom_order === 'string' ? mod.custom_order : '';
+    hiddenEl.value = typeof mod.hidden_apps === 'string' ? mod.hidden_apps : '';
+  }
+
+  async function save() {
+    if (!window.viperMod) {
+      setStatus('Launcher API unavailable', false);
+      return;
+    }
+    const next = Object.assign({}, cachedCfg);
+    next.mod = Object.assign({}, cachedCfg.mod || {}, {
+      auto_relocate: autoEl.checked,
+      custom_order: orderEl.value.trim(),
+      hidden_apps: hiddenEl.value.trim()
+    });
+    try {
+      await window.viperMod.saveParsed(next);
+      cachedCfg = next;
+      setStatus('Saved to mods/viper_phone_app_organizer.toml', true);
+    } catch (e) {
+      setStatus('Save failed: ' + (e && e.message ? e.message : e), false);
+    }
+  }
+
+  saveBtn.addEventListener('click', save);
+  resetBtn.addEventListener('click', function () {
+    autoEl.checked = true;
+    orderEl.value = '';
+    hiddenEl.value = '';
+    save();
+  });
+
+  if (window.viperMod) {
+    window.viperMod.onConfig(applyConfig);
+    window.viperMod.getParsed().then(applyConfig).catch(function () {});
+  }
+})();
+</script>
+</body>
+</html>
