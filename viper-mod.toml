@@ -2,7 +2,7 @@
 id = "phone-app-organizer"
 dll = "viper_phone_app_organizer.dll"
 name = "Phone App Organizer"
-description = "Rearrange, hide, and automatically relocate colliding in-game phone app icons so multiple phone-app mods (such as Panda Mart, Vice Hustle, Custom Radio, and VISF) work side by side without overwriting each other's slots. Includes signature-verified chained DataModel detours, an interactive Mod Menu with live discovered-app list (Move Up / Move Down / Move to Top / Hide / Show / Reset to Stock), focused-app quick controls, optional rebindable hotkeys, persistent layout storage, and a custom Launcher settings UI."
+description = "Organize GTA VI in-game phone home screen app icons across multiple swipeable pages, hide unused apps, and automatically relocate colliding phone-app mods (such as Panda Mart, Vice Hustle, Custom Radio, and VISF) so they never overwrite each other's slots. Includes signature-verified chained DataModel detours, live LB/RB, Q/E, and edge-swipe page switching with HUD page indicator, per-app page assignment, an interactive Mod Menu, optional rebindable hotkeys, persistent layout storage, and a custom Launcher settings UI."
 license = "GPL-3.0-or-later"
 abi = 2
 ui = "viper_phone_app_organizer.ui.html"

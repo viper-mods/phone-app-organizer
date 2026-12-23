@@ -1,8 +1,9 @@
 //! Phone App Organizer (`viper_phone_app_organizer`) for GTA VI (VIper).
 //!
-//! Rearranges, hides, and automatically relocates colliding in-game phone home screen
-//! app icons so multiple phone-app mods (such as Panda Mart, Vice Hustle, Custom Radio,
-//! and VISF) can coexist without overwriting each other's slots.
+//! Organizes GTA VI in-game phone home screen app icons across multiple swipeable
+//! pages, rearranges/hides apps, and automatically relocates colliding mod apps
+//! (such as Panda Mart, Vice Hustle, Custom Radio, and VISF) so they never
+//! overwrite each other's slots.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -19,12 +20,15 @@ mod runtime {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use viper::controls::{self, Control};
     use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-    use viper::{Game, Mod, Result};
+    use viper::{Flow, Game, Mod, Result};
 
     use crate::hooks::{self, STATE};
     use crate::layout::{
-        decode_hex_list, encode_hex_list, format_app_name, DiscoveredApp, LayoutConfig,
+        decode_hex_list, decode_page_assignments, encode_hex_list, encode_page_assignments,
+        format_app_name, format_page_indicator, step_page, DiscoveredApp, LayoutConfig,
+        APPS_PER_PAGE_PRESETS, DEFAULT_APPS_PER_PAGE,
     };
 
     const PAGE_MAIN: u32 = 0;
@@ -34,8 +38,41 @@ mod runtime {
     const STORE_AUTO_RELOCATE: &str = "auto_relocate";
     const STORE_CUSTOM_ORDER: &str = "custom_order";
     const STORE_HIDDEN_APPS: &str = "hidden_apps";
+    const STORE_APPS_PER_PAGE: &str = "apps_per_page";
+    const STORE_APP_PAGES: &str = "app_pages";
+    const STORE_PAGE_WRAP: &str = "page_wrap";
+    const STORE_SWIPE_SWITCH: &str = "swipe_switch";
 
-    /// Loads saved config from `g.settings()` (launcher TOML) and `g.store()` (in-game store).
+    const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
+    const CTRL_FRONTEND_RB: Control = Control::named("INPUT_FRONTEND_RB");
+    const CTRL_PHONE_LEFT: Control = Control::named("INPUT_CELLPHONE_LEFT");
+    const CTRL_PHONE_RIGHT: Control = Control::named("INPUT_CELLPHONE_RIGHT");
+    const CTRL_PHONE_SELECT: Control = Control::named("INPUT_CELLPHONE_SELECT");
+    const CTRL_PHONE_CANCEL: Control = Control::named("INPUT_CELLPHONE_CANCEL");
+
+    const PAGE_SWITCH_DEBOUNCE_MS: u64 = 220;
+    const PAGE_INDICATOR_MS: u32 = 2200;
+
+    fn apps_per_page_preset_index(n: usize) -> usize {
+        APPS_PER_PAGE_PRESETS
+            .iter()
+            .position(|&p| p == n)
+            .unwrap_or(0)
+    }
+
+    fn apps_per_page_options() -> Vec<String> {
+        vec![
+            String::from("9 (3x3)"),
+            String::from("12 (3x4)"),
+            String::from("6 (3x2)"),
+            String::from("16 (4x4)"),
+            String::from("Off (Single Page)"),
+        ]
+    }
+
+    /// Loads saved config from `g.store()` (in-game store) and `g.settings()` (launcher TOML).
+    /// Fully backwards-compatible with v0.1.0 configs that only have `auto_relocate`,
+    /// `custom_order`, and `hidden_apps`.
     fn load_config(g: &Game<'_>) -> LayoutConfig {
         let settings = g.settings();
         let store = g.store();
@@ -57,10 +94,36 @@ mod runtime {
             .or_else(|| settings.get(STORE_HIDDEN_APPS))
             .unwrap_or_default();
 
+        let apps_per_page = store
+            .get_i64(STORE_APPS_PER_PAGE)
+            .or_else(|| settings.get_i64(STORE_APPS_PER_PAGE))
+            .map(|v| LayoutConfig::sanitize_apps_per_page(v.max(0) as usize))
+            .unwrap_or(DEFAULT_APPS_PER_PAGE);
+
+        let app_pages_raw = store
+            .get(STORE_APP_PAGES)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.get(STORE_APP_PAGES))
+            .unwrap_or_default();
+
+        let page_wrap = store
+            .get_bool(STORE_PAGE_WRAP)
+            .or_else(|| settings.get_bool(STORE_PAGE_WRAP))
+            .unwrap_or(true);
+
+        let swipe_switch = store
+            .get_bool(STORE_SWIPE_SWITCH)
+            .or_else(|| settings.get_bool(STORE_SWIPE_SWITCH))
+            .unwrap_or(true);
+
         LayoutConfig {
             auto_relocate,
             custom_order: decode_hex_list(&custom_order_raw),
             hidden_apps: decode_hex_list(&hidden_apps_raw),
+            apps_per_page,
+            page_assignments: decode_page_assignments(&app_pages_raw),
+            page_wrap,
+            swipe_switch,
         }
     }
 
@@ -68,17 +131,27 @@ mod runtime {
     fn save_config(g: &Game<'_>, cfg: &LayoutConfig) -> Result<()> {
         let order_str = encode_hex_list(&cfg.custom_order);
         let hidden_str = encode_hex_list(&cfg.hidden_apps);
+        let pages_str = encode_page_assignments(&cfg.page_assignments);
+        let apps_per_page = cfg.apps_per_page as i64;
 
         let store = g.store();
         store.set(STORE_AUTO_RELOCATE, cfg.auto_relocate)?;
         store.set(STORE_CUSTOM_ORDER, &order_str)?;
         store.set(STORE_HIDDEN_APPS, &hidden_str)?;
+        store.set(STORE_APPS_PER_PAGE, apps_per_page)?;
+        store.set(STORE_APP_PAGES, &pages_str)?;
+        store.set(STORE_PAGE_WRAP, cfg.page_wrap)?;
+        store.set(STORE_SWIPE_SWITCH, cfg.swipe_switch)?;
         let _ = store.save();
 
         let settings = g.settings();
         let _ = settings.set(STORE_AUTO_RELOCATE, cfg.auto_relocate);
         let _ = settings.set(STORE_CUSTOM_ORDER, &order_str);
         let _ = settings.set(STORE_HIDDEN_APPS, &hidden_str);
+        let _ = settings.set(STORE_APPS_PER_PAGE, apps_per_page);
+        let _ = settings.set(STORE_APP_PAGES, &pages_str);
+        let _ = settings.set(STORE_PAGE_WRAP, cfg.page_wrap);
+        let _ = settings.set(STORE_SWIPE_SWITCH, cfg.swipe_switch);
         let _ = settings.save();
 
         Ok(())
@@ -92,6 +165,36 @@ mod runtime {
         }
         let focused = hooks::focused_app_id();
         (focused != 0).then_some(focused)
+    }
+
+    fn action_switch_page(g: &Game<'_>, delta: isize, quiet_if_single: bool) -> Result<()> {
+        let (switched, active, total) = {
+            let mut st = STATE.lock();
+            let total = st.page_count.max(1);
+            if let Some(next) = step_page(st.active_page, total, delta, st.config.page_wrap) {
+                st.active_page = next;
+                (true, next, total)
+            } else {
+                (false, st.active_page.min(total - 1), total)
+            }
+        };
+
+        if switched {
+            let _ = hooks::trigger_home_refresh();
+            let indicator = format_page_indicator(active, total, false);
+            let _ = g.help_text(&indicator, PAGE_INDICATOR_MS);
+            Ok(())
+        } else if quiet_if_single {
+            Ok(())
+        } else if total <= 1 {
+            g.notify("Only 1 phone page right now. Lower Apps Per Page or move an app to Page 2.")
+        } else {
+            g.notify(&format!(
+                "Already on page {}/{} (enable Wrap Around Pages to loop).",
+                active + 1,
+                total
+            ))
+        }
     }
 
     fn action_move_up(g: &Game<'_>, app_id: Option<u32>) -> Result<()> {
@@ -150,6 +253,9 @@ mod runtime {
             let mut st = STATE.lock();
             let discovered = st.discovered.clone();
             let changed = st.config.move_to_top(target, &discovered);
+            if changed {
+                st.active_page = 0;
+            }
             (changed, st.config.clone())
         };
         if changed {
@@ -157,12 +263,80 @@ mod runtime {
             let refreshed = hooks::trigger_home_refresh();
             let name = format_app_name(target);
             if refreshed {
-                g.notify(&format!("Moved {name} to slot #1."))
+                g.notify(&format!("Moved {name} to Page 1, slot #1."))
             } else {
-                g.notify(&format!("Moved {name} to slot #1 (reopen phone to apply)."))
+                g.notify(&format!(
+                    "Moved {name} to Page 1, slot #1 (reopen phone to apply)."
+                ))
             }
         } else {
-            g.notify(&format!("{} is already at slot #1.", format_app_name(target)))
+            g.notify(&format!(
+                "{} is already at Page 1, slot #1.",
+                format_app_name(target)
+            ))
+        }
+    }
+
+    fn action_move_next_page(g: &Game<'_>, app_id: Option<u32>) -> Result<()> {
+        let Some(target) = resolve_target_app(app_id) else {
+            return g.notify("No focused phone app yet. Open your phone and highlight an app.");
+        };
+        let (moved_to, cfg_copy) = {
+            let mut st = STATE.lock();
+            let discovered = st.discovered.clone();
+            let moved_to = st.config.move_to_next_page(target, &discovered);
+            if let Some(p) = moved_to {
+                st.active_page = p as usize;
+            }
+            (moved_to, st.config.clone())
+        };
+        if let Some(new_page) = moved_to {
+            save_config(g, &cfg_copy)?;
+            let refreshed = hooks::trigger_home_refresh();
+            let name = format_app_name(target);
+            if refreshed {
+                g.notify(&format!("Moved {name} to Page {}.", new_page + 1))
+            } else {
+                g.notify(&format!(
+                    "Moved {name} to Page {} (reopen phone to apply).",
+                    new_page + 1
+                ))
+            }
+        } else {
+            g.notify(&format!(
+                "{} is already alone on the last page.",
+                format_app_name(target)
+            ))
+        }
+    }
+
+    fn action_move_prev_page(g: &Game<'_>, app_id: Option<u32>) -> Result<()> {
+        let Some(target) = resolve_target_app(app_id) else {
+            return g.notify("No focused phone app yet. Open your phone and highlight an app.");
+        };
+        let (moved_to, cfg_copy) = {
+            let mut st = STATE.lock();
+            let discovered = st.discovered.clone();
+            let moved_to = st.config.move_to_prev_page(target, &discovered);
+            if let Some(p) = moved_to {
+                st.active_page = p as usize;
+            }
+            (moved_to, st.config.clone())
+        };
+        if let Some(new_page) = moved_to {
+            save_config(g, &cfg_copy)?;
+            let refreshed = hooks::trigger_home_refresh();
+            let name = format_app_name(target);
+            if refreshed {
+                g.notify(&format!("Moved {name} to Page {}.", new_page + 1))
+            } else {
+                g.notify(&format!(
+                    "Moved {name} to Page {} (reopen phone to apply).",
+                    new_page + 1
+                ))
+            }
+        } else {
+            g.notify(&format!("{} is already on Page 1.", format_app_name(target)))
         }
     }
 
@@ -190,14 +364,132 @@ mod runtime {
         let cfg_copy = {
             let mut st = STATE.lock();
             st.config.reset();
+            st.active_page = 0;
             st.config.clone()
         };
         save_config(g, &cfg_copy)?;
         let refreshed = hooks::trigger_home_refresh();
         if refreshed {
-            g.notify("Phone app order reset to stock.")
+            g.notify("Phone app order and page assignments reset to stock.")
         } else {
-            g.notify("Phone app order reset to stock (reopen phone to apply).")
+            g.notify("Phone app order and page assignments reset to stock (reopen phone to apply).")
+        }
+    }
+
+    // =========================================================================
+    // In-Game Swipe / LB-RB / Q-E Page Switch Poller
+    // =========================================================================
+
+    struct SwipePoller {
+        prev_lb: bool,
+        prev_rb: bool,
+        prev_left: bool,
+        prev_right: bool,
+        prev_select: bool,
+        prev_cancel: bool,
+        last_switch_ms: u64,
+        last_epoch: u32,
+    }
+
+    impl SwipePoller {
+        fn new() -> Self {
+            Self {
+                prev_lb: false,
+                prev_rb: false,
+                prev_left: false,
+                prev_right: false,
+                prev_select: false,
+                prev_cancel: false,
+                last_switch_ms: 0,
+                last_epoch: 0,
+            }
+        }
+
+        fn tick(&mut self, g: &Game<'_>) -> Result<Flow> {
+            let lb = controls::pressed(g, CTRL_FRONTEND_LB);
+            let rb = controls::pressed(g, CTRL_FRONTEND_RB);
+            let left = controls::pressed(g, CTRL_PHONE_LEFT);
+            let right = controls::pressed(g, CTRL_PHONE_RIGHT);
+            let select = controls::pressed(g, CTRL_PHONE_SELECT);
+            let cancel = controls::pressed(g, CTRL_PHONE_CANCEL);
+
+            let lb_edge = lb && !self.prev_lb;
+            let rb_edge = rb && !self.prev_rb;
+            let left_edge = left && !self.prev_left;
+            let right_edge = right && !self.prev_right;
+            let select_edge = select && !self.prev_select;
+            let cancel_edge = cancel && !self.prev_cancel;
+
+            self.prev_lb = lb;
+            self.prev_rb = rb;
+            self.prev_left = left;
+            self.prev_right = right;
+            self.prev_select = select;
+            self.prev_cancel = cancel;
+
+            // Never interfere while any VIper Mod Menu is open.
+            if viper::host::any_menu_blocking() {
+                return Ok(Flow::Continue);
+            }
+
+            if !hooks::is_on_home_screen() {
+                return Ok(Flow::Continue);
+            }
+
+            // Leaving the home screen (closing phone or launching an app).
+            if cancel_edge || select_edge {
+                hooks::set_on_home_screen(false);
+                return Ok(Flow::Continue);
+            }
+
+            let now = g.now_ms();
+            let epoch = hooks::home_refresh_epoch();
+            let (swipe_enabled, active_page, page_count, first_app, last_app) = {
+                let st = STATE.lock();
+                (
+                    st.config.swipe_switch,
+                    st.active_page,
+                    st.page_count,
+                    st.active_page_apps.first().copied().unwrap_or(0),
+                    st.active_page_apps.last().copied().unwrap_or(0),
+                )
+            };
+
+            // Show subtle page indicator when the phone home screen opens with >1 page.
+            if epoch != self.last_epoch {
+                self.last_epoch = epoch;
+                if page_count > 1 && now.saturating_sub(self.last_switch_ms) > 400 {
+                    let indicator = format_page_indicator(active_page, page_count, swipe_enabled);
+                    let _ = g.help_text(&indicator, PAGE_INDICATOR_MS);
+                }
+            }
+
+            if !swipe_enabled || page_count <= 1 {
+                return Ok(Flow::Continue);
+            }
+            if now.saturating_sub(self.last_switch_ms) < PAGE_SWITCH_DEBOUNCE_MS {
+                return Ok(Flow::Continue);
+            }
+
+            let focused = hooks::focused_app_id();
+            let delta = if lb_edge {
+                -1
+            } else if rb_edge {
+                1
+            } else if left_edge && focused != 0 && focused == first_app {
+                -1
+            } else if right_edge && focused != 0 && focused == last_app {
+                1
+            } else {
+                0
+            };
+
+            if delta != 0 {
+                self.last_switch_ms = now;
+                let _ = action_switch_page(g, delta, true);
+            }
+
+            Ok(Flow::Continue)
         }
     }
 
@@ -221,6 +513,11 @@ mod runtime {
         fn build_main_rows(&self) -> Vec<Row> {
             let st = STATE.lock();
             let auto_reloc = st.config.auto_relocate;
+            let apps_per_page = st.config.apps_per_page;
+            let swipe_switch = st.config.swipe_switch;
+            let page_wrap = st.config.page_wrap;
+            let active_page = st.active_page;
+            let page_count = st.page_count.max(1);
             let app_count = st.discovered.len();
             let reloc = st.last_relocated_count;
             let hooks_ok = st.hooks_installed;
@@ -233,16 +530,46 @@ mod runtime {
             let focused_hidden = focused != 0 && st.config.is_hidden(focused);
             drop(st);
 
+            let page_detail = format!("Page {}/{}", active_page + 1, page_count);
             let apps_detail = if reloc > 0 {
-                format!("{app_count} apps · {reloc} relocated")
+                format!("{app_count} apps · {page_count}p · {reloc} reloc")
             } else {
-                format!("{app_count} apps")
+                format!("{app_count} apps · {page_count}p")
             };
 
             vec![
+                Row::action("Next Phone Page")
+                    .id("next_page")
+                    .detail(page_detail.clone())
+                    .description("Switch to the next phone home screen page (in-game: RB / E or swipe Right past last app)."),
+                Row::action("Previous Phone Page")
+                    .id("prev_page")
+                    .detail(page_detail)
+                    .description("Switch to the previous phone home screen page (in-game: LB / Q or swipe Left past first app)."),
+                Row::list(
+                    "Apps Per Page",
+                    apps_per_page_options(),
+                    apps_per_page_preset_index(apps_per_page),
+                )
+                .id("apps_per_page")
+                .description("How many auto-placed apps fit on one phone page before overflowing to the next page."),
+                Row::toggle("Swipe & LB/RB Page Switch", swipe_switch)
+                    .id("swipe_switch")
+                    .description("Switch phone pages directly while on the home screen using LB/RB, Q/E, or swiping Left/Right past the first/last app."),
+                Row::toggle("Wrap Around Pages", page_wrap)
+                    .id("page_wrap")
+                    .description("Loop back to Page 1 when swiping past the last page (and vice versa)."),
                 Row::toggle("Auto-Relocate Colliding Mod Apps", auto_reloc)
                     .id("auto_relocate")
                     .description("Automatically places colliding or newly installed mod apps (e.g. Panda Mart + Vice Hustle) into free slots instead of overwriting."),
+                Row::action("Move Focused App to Next Page")
+                    .id("focused_next_page")
+                    .detail(focused_label.clone())
+                    .description("Moves the currently focused phone app to the next page (creates a new page if needed)."),
+                Row::action("Move Focused App to Previous Page")
+                    .id("focused_prev_page")
+                    .detail(focused_label.clone())
+                    .description("Moves the currently focused phone app to the previous page."),
                 Row::action("Move Focused App Earlier")
                     .id("focused_up")
                     .detail(focused_label.clone())
@@ -254,7 +581,7 @@ mod runtime {
                 Row::action("Move Focused App to Top")
                     .id("focused_top")
                     .detail(focused_label.clone())
-                    .description("Moves the currently focused phone app to slot #1."),
+                    .description("Moves the currently focused phone app to Page 1, slot #1."),
                 Row::action(if focused_hidden {
                     "Show Focused App"
                 } else {
@@ -267,17 +594,18 @@ mod runtime {
                     .id("discovered_apps")
                     .detail(apps_detail)
                     .description(format!(
-                        "Browse, reorder, or hide any discovered phone app. Hooks active: {hooks_ok}/3."
+                        "Browse, reorder, move between pages, or hide any discovered phone app. Hooks active: {hooks_ok}/3."
                     )),
                 Row::action("Reset to Stock Order")
                     .id("reset_order")
-                    .description("Clears custom slot ordering and un-hides all apps."),
+                    .description("Clears custom slot ordering, per-app page assignments, and un-hides all apps."),
             ]
         }
 
         fn build_apps_page(&mut self) -> Page {
             let st = STATE.lock();
             self.apps_snapshot = st.discovered.clone();
+            let page_count = st.page_count.max(1);
             drop(st);
 
             let rows = if self.apps_snapshot.is_empty() {
@@ -289,23 +617,27 @@ mod runtime {
                     .iter()
                     .map(|app| {
                         let slot_prefix = if app.visible {
-                            format!("#{} ", app.slot + 1)
+                            if page_count > 1 {
+                                format!("P{} #{} ", app.page + 1, app.slot + 1)
+                            } else {
+                                format!("#{} ", app.slot + 1)
+                            }
                         } else {
                             String::from("[Hidden] ")
                         };
                         let status = if !app.visible {
                             String::from("Hidden")
                         } else if app.relocated {
-                            String::from("Visible · Relocated")
+                            format!("Page {} · Reloc", app.page + 1)
                         } else if app.is_custom {
-                            String::from("Visible · Mod")
+                            format!("Page {} · Mod", app.page + 1)
                         } else {
-                            String::from("Visible")
+                            format!("Page {}", app.page + 1)
                         };
                         Row::submenu(format!("{slot_prefix}{}", app.label))
                             .detail(status)
                             .description(format!(
-                                "App ID: {:#010X} · Requested slot #{} · Select to Move Up / Down / Hide",
+                                "App ID: {:#010X} · Requested slot #{} · Select to Move Page / Up / Down / Hide",
                                 app.app_id,
                                 app.requested_slot + 1
                             ))
@@ -319,22 +651,34 @@ mod runtime {
         fn build_app_detail_page(&self, app_id: u32) -> Page {
             let st = STATE.lock();
             let hidden = st.config.is_hidden(app_id);
-            let slot_text = st
+            let page_count = st.page_count.max(1);
+            let (page_text, slot_text) = st
                 .discovered
                 .iter()
                 .find(|a| a.app_id == app_id)
                 .map(|a| {
                     if a.visible {
-                        format!("Slot #{}", a.slot + 1)
+                        (
+                            format!("Page {}/{}", a.page + 1, page_count),
+                            format!("P{} #{}", a.page + 1, a.slot + 1),
+                        )
                     } else {
-                        String::from("Hidden")
+                        (String::from("Hidden"), String::from("Hidden"))
                     }
                 })
-                .unwrap_or_else(|| String::from("Unplaced"));
+                .unwrap_or_else(|| (String::from("Unplaced"), String::from("Unplaced")));
             drop(st);
 
             let name = format_app_name(app_id);
             let rows = vec![
+                Row::action("Move to Next Page")
+                    .id("detail_next_page")
+                    .detail(page_text.clone())
+                    .description("Move this app to the next phone page (creates a new page if needed)."),
+                Row::action("Move to Previous Page")
+                    .id("detail_prev_page")
+                    .detail(page_text)
+                    .description("Move this app to the previous phone page."),
                 Row::action("Move Up (Earlier)")
                     .id("detail_up")
                     .detail(slot_text.clone())
@@ -343,13 +687,17 @@ mod runtime {
                     .id("detail_down")
                     .detail(slot_text.clone())
                     .description("Move this app one slot later on the phone home screen."),
-                Row::action("Move to Top (Slot #1)")
+                Row::action("Move to Top (Page 1, #1)")
                     .id("detail_top")
                     .detail(slot_text)
-                    .description("Pin this app to the first slot on the phone home screen."),
+                    .description("Pin this app to the first slot of Page 1."),
                 Row::action(if hidden { "Show App" } else { "Hide App" })
                     .id("detail_toggle_hide")
-                    .detail(if hidden { "Currently Hidden" } else { "Currently Visible" })
+                    .detail(if hidden {
+                        "Currently Hidden"
+                    } else {
+                        "Currently Visible"
+                    })
                     .description("Toggle whether this app appears on the phone home screen."),
             ];
             Page::new(PAGE_APP_DETAIL, name, rows).key("app_detail")
@@ -363,23 +711,108 @@ mod runtime {
 
         fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
             match event {
-                Event::Toggled { page: PAGE_MAIN, on, .. }
-                    if event.is(menu, "auto_relocate") =>
-                {
-                    let cfg_copy = {
-                        let mut st = STATE.lock();
-                        st.config.auto_relocate = on;
-                        st.config.clone()
-                    };
-                    save_config(g, &cfg_copy)?;
-                    let _ = hooks::trigger_home_refresh();
-                    g.notify(if on {
-                        "Auto-Relocate Colliding Mod Apps: ON"
-                    } else {
-                        "Auto-Relocate Colliding Mod Apps: OFF"
-                    })?;
+                Event::Toggled {
+                    page: PAGE_MAIN,
+                    on,
+                    ..
+                } => match event.row_id(menu) {
+                    Some("auto_relocate") => {
+                        let cfg_copy = {
+                            let mut st = STATE.lock();
+                            st.config.auto_relocate = on;
+                            st.config.clone()
+                        };
+                        save_config(g, &cfg_copy)?;
+                        let _ = hooks::trigger_home_refresh();
+                        g.notify(if on {
+                            "Auto-Relocate Colliding Mod Apps: ON"
+                        } else {
+                            "Auto-Relocate Colliding Mod Apps: OFF"
+                        })?;
+                    }
+                    Some("swipe_switch") => {
+                        let cfg_copy = {
+                            let mut st = STATE.lock();
+                            st.config.swipe_switch = on;
+                            st.config.clone()
+                        };
+                        save_config(g, &cfg_copy)?;
+                        g.notify(if on {
+                            "Swipe & LB/RB Page Switch: ON"
+                        } else {
+                            "Swipe & LB/RB Page Switch: OFF"
+                        })?;
+                    }
+                    Some("page_wrap") => {
+                        let cfg_copy = {
+                            let mut st = STATE.lock();
+                            st.config.page_wrap = on;
+                            st.config.clone()
+                        };
+                        save_config(g, &cfg_copy)?;
+                        g.notify(if on {
+                            "Wrap Around Pages: ON"
+                        } else {
+                            "Wrap Around Pages: OFF"
+                        })?;
+                    }
+                    _ => {}
+                },
+                Event::Changed {
+                    page: PAGE_MAIN,
+                    value,
+                    ..
+                } if event.is(menu, "apps_per_page") => {
+                    if let Some(idx) = value.as_index() {
+                        let per_page = APPS_PER_PAGE_PRESETS
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(DEFAULT_APPS_PER_PAGE);
+                        let cfg_copy = {
+                            let mut st = STATE.lock();
+                            st.config.apps_per_page = per_page;
+                            st.active_page = 0;
+                            st.config.clone()
+                        };
+                        save_config(g, &cfg_copy)?;
+                        let _ = hooks::trigger_home_refresh();
+                        if per_page == 0 {
+                            g.notify("Apps Per Page: Off (Single Page)")?;
+                        } else {
+                            g.notify(&format!("Apps Per Page: {per_page}"))?;
+                        }
+                        if let Some(p) = menu.page_mut() {
+                            p.set_rows(self.build_main_rows());
+                        }
+                    }
                 }
-                Event::Selected { page: PAGE_MAIN, .. } => match event.row_id(menu) {
+                Event::Selected {
+                    page: PAGE_MAIN, ..
+                } => match event.row_id(menu) {
+                    Some("next_page") => {
+                        action_switch_page(g, 1, false)?;
+                        if let Some(p) = menu.page_mut() {
+                            p.set_rows(self.build_main_rows());
+                        }
+                    }
+                    Some("prev_page") => {
+                        action_switch_page(g, -1, false)?;
+                        if let Some(p) = menu.page_mut() {
+                            p.set_rows(self.build_main_rows());
+                        }
+                    }
+                    Some("focused_next_page") => {
+                        action_move_next_page(g, None)?;
+                        if let Some(p) = menu.page_mut() {
+                            p.set_rows(self.build_main_rows());
+                        }
+                    }
+                    Some("focused_prev_page") => {
+                        action_move_prev_page(g, None)?;
+                        if let Some(p) = menu.page_mut() {
+                            p.set_rows(self.build_main_rows());
+                        }
+                    }
                     Some("focused_up") => action_move_up(g, None)?,
                     Some("focused_down") => action_move_down(g, None)?,
                     Some("focused_top") => action_move_to_top(g, None)?,
@@ -396,16 +829,24 @@ mod runtime {
                     }
                     _ => {}
                 },
-                Event::Selected { page: PAGE_APPS, row } => {
+                Event::Selected {
+                    page: PAGE_APPS,
+                    row,
+                } => {
                     if let Some(app) = self.apps_snapshot.get(row) {
                         self.selected_app_id = app.app_id;
                         let detail_page = self.build_app_detail_page(app.app_id);
                         menu.push(detail_page);
                     }
                 }
-                Event::Selected { page: PAGE_APP_DETAIL, .. } => {
+                Event::Selected {
+                    page: PAGE_APP_DETAIL,
+                    ..
+                } => {
                     let id = self.selected_app_id;
                     match event.row_id(menu) {
+                        Some("detail_next_page") => action_move_next_page(g, Some(id))?,
+                        Some("detail_prev_page") => action_move_prev_page(g, Some(id))?,
                         Some("detail_up") => action_move_up(g, Some(id))?,
                         Some("detail_down") => action_move_down(g, Some(id))?,
                         Some("detail_top") => action_move_to_top(g, Some(id))?,
@@ -425,13 +866,17 @@ mod runtime {
 
     pub fn register(m: &mut Mod) {
         m.author("VIper Community")
-            .description("Rearrange, hide, and auto-relocate GTA VI in-game phone app icons")
+            .description("Multi-page GTA VI in-game phone home screen organizer, app hider, and collision auto-relocator")
             .url("https://viper-mods.com");
 
         // Standardized Mod Menu (auto-assigned F5-F12 in Key Bindings; zero hardcoded F-keys).
         m.mod_menu(OrganizerMenu::new());
 
         // Rebindable unbound quick actions (bind optionally in Key Bindings).
+        m.unbound_action("next_page", |g| action_switch_page(g, 1, false));
+        m.unbound_action("prev_page", |g| action_switch_page(g, -1, false));
+        m.unbound_action("move_next_page", |g| action_move_next_page(g, None));
+        m.unbound_action("move_prev_page", |g| action_move_prev_page(g, None));
         m.unbound_action("move_up", |g| action_move_up(g, None));
         m.unbound_action("move_down", |g| action_move_down(g, None));
         m.unbound_action("toggle_hide", |g| action_toggle_hide(g, None));
@@ -442,6 +887,7 @@ mod runtime {
             {
                 let mut st = STATE.lock();
                 st.config = cfg;
+                st.active_page = 0;
             }
             match hooks::install() {
                 Ok((count, summary)) => {
@@ -451,6 +897,8 @@ mod runtime {
                     viper::log!("phone-app-organizer: hook init failed: {e}");
                 }
             }
+            let mut poller = SwipePoller::new();
+            g.every(50, move |g| poller.tick(g));
             Ok(())
         });
 

@@ -55,18 +55,25 @@
   .label-col { flex: 1; }
   .label-title { font-weight: 550; }
   .label-desc { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
-  input[type="text"], textarea {
-    width: 100%;
+  input[type="text"], textarea, select {
     background: rgba(15, 18, 28, 0.85);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 7px;
     padding: 7px 9px;
     font-size: 12px;
+  }
+  input[type="text"], textarea {
+    width: 100%;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     margin-top: 6px;
   }
-  textarea { resize: vertical; min-height: 54px; }
+  select {
+    min-width: 165px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  textarea { resize: vertical; min-height: 52px; }
   .switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
@@ -126,8 +133,45 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Phone App Organizer</h1>
-  <p class="sub">Rearrange, hide, and auto-relocate colliding GTA VI phone home screen app icons (Panda Mart, Vice Hustle, Custom Radio, VISF, and more).</p>
+  <h1>Phone App Organizer <span style="font-size:12px;font-weight:500;color:var(--muted);">v0.2.0-beta.1</span></h1>
+  <p class="sub">Organize GTA VI phone home screen apps across multiple swipeable pages, hide unused apps, and auto-relocate colliding mod apps (Panda Mart, Vice Hustle, Custom Radio, VISF, and more).</p>
+
+  <div class="card">
+    <h2>Multi-Page Home Screen</h2>
+    <div class="row">
+      <div class="label-col">
+        <div class="label-title">Apps Per Page</div>
+        <div class="label-desc">Maximum auto-placed apps on one phone page before overflowing to Page 2, Page 3, etc.</div>
+      </div>
+      <select id="apps_per_page">
+        <option value="9">9 (3x3 Default)</option>
+        <option value="12">12 (3x4)</option>
+        <option value="6">6 (3x2)</option>
+        <option value="16">16 (4x4)</option>
+        <option value="0">Off (Single Page)</option>
+      </select>
+    </div>
+    <div class="row">
+      <div class="label-col">
+        <div class="label-title">Swipe &amp; LB/RB Page Switching</div>
+        <div class="label-desc">While on the phone home screen, press <strong>LB/RB</strong> (or <strong>Q/E</strong>) — or press <strong>Left/Right</strong> past the first/last app — to swipe between pages.</div>
+      </div>
+      <label class="switch">
+        <input id="swipe_switch" type="checkbox" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="row">
+      <div class="label-col">
+        <div class="label-title">Wrap Around Pages</div>
+        <div class="label-desc">Loop from the last page back to Page 1 (and from Page 1 back to the last page).</div>
+      </div>
+      <label class="switch">
+        <input id="page_wrap" type="checkbox" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
 
   <div class="card">
     <h2>Collision Protection</h2>
@@ -146,8 +190,13 @@
   <div class="card">
     <h2>Saved Layout Overrides</h2>
     <div class="row" style="display:block;">
+      <div class="label-title">Per-App Page Assignments (optional)</div>
+      <div class="label-desc">Comma-separated <code>AppId:Page</code> pairs using 1-based page numbers (e.g. <code>PandaMartRoot:2, ViceHustleRoot:2</code>). Spread apps across pages intentionally even when under the per-page limit, or assign live in the in-game Mod Menu.</div>
+      <textarea id="app_pages" placeholder="e.g. PandaMartRoot:2, ViceHustleRoot:2"></textarea>
+    </div>
+    <div class="row" style="display:block;">
       <div class="label-title">Custom App Order (optional)</div>
-      <div class="label-desc">Comma-separated hex app IDs or names (e.g. <code>0x5af9e133, PandaMartRoot, ViceHustleRoot</code>). Leave blank to use stock order + auto-relocation, or arrange live inside the in-game Mod Menu.</div>
+      <div class="label-desc">Comma-separated hex app IDs or names (e.g. <code>0x5af9e133, PandaMartRoot, ViceHustleRoot</code>). Leave blank to use stock order + auto-relocation.</div>
       <textarea id="custom_order" placeholder="Leave blank for stock order"></textarea>
     </div>
     <div class="row" style="display:block;">
@@ -160,7 +209,7 @@
   <div class="card">
     <h2>In-Game Controls</h2>
     <div class="hint">
-      Open the <strong>Phone App Organizer</strong> Mod Menu using its auto-assigned key in the VIper Launcher <strong>Key Bindings</strong> tab. You can also optionally bind <code>move_up</code>, <code>move_down</code>, <code>toggle_hide</code>, and <code>reset_order</code> to reorganize whichever app is currently focused on your phone.
+      Open the <strong>Phone App Organizer</strong> Mod Menu using its auto-assigned key in the VIper Launcher <strong>Key Bindings</strong> tab. While viewing the phone home screen with multiple pages, press <strong>LB / RB</strong> (or <strong>Q / E</strong>) or swipe <strong>Left / Right</strong> past the first/last app to switch pages. You can also bind <code>next_page</code>, <code>prev_page</code>, <code>move_next_page</code>, <code>move_prev_page</code>, <code>move_up</code>, <code>move_down</code>, <code>toggle_hide</code>, and <code>reset_order</code> in <strong>Key Bindings</strong>.
     </div>
   </div>
 
@@ -175,7 +224,11 @@
 
 <script>
 (function () {
+  const appsPerPageEl = document.getElementById('apps_per_page');
+  const swipeEl = document.getElementById('swipe_switch');
+  const wrapEl = document.getElementById('page_wrap');
   const autoEl = document.getElementById('auto_relocate');
+  const appPagesEl = document.getElementById('app_pages');
   const orderEl = document.getElementById('custom_order');
   const hiddenEl = document.getElementById('hidden_apps');
   const statusEl = document.getElementById('status');
@@ -199,10 +252,20 @@
     return fallback;
   }
 
+  function parseAppsPerPage(v) {
+    const n = typeof v === 'number' ? v : parseInt(String(v ?? ''), 10);
+    if (Number.isFinite(n) && [0, 6, 9, 12, 16].includes(n)) return String(n);
+    return '9';
+  }
+
   function applyConfig(cfg) {
     cachedCfg = cfg && typeof cfg === 'object' ? cfg : {};
     const mod = cachedCfg.mod || {};
+    appsPerPageEl.value = parseAppsPerPage(mod.apps_per_page);
+    swipeEl.checked = parseBool(mod.swipe_switch, true);
+    wrapEl.checked = parseBool(mod.page_wrap, true);
     autoEl.checked = parseBool(mod.auto_relocate, true);
+    appPagesEl.value = typeof mod.app_pages === 'string' ? mod.app_pages : '';
     orderEl.value = typeof mod.custom_order === 'string' ? mod.custom_order : '';
     hiddenEl.value = typeof mod.hidden_apps === 'string' ? mod.hidden_apps : '';
   }
@@ -214,7 +277,11 @@
     }
     const next = Object.assign({}, cachedCfg);
     next.mod = Object.assign({}, cachedCfg.mod || {}, {
+      apps_per_page: parseInt(appsPerPageEl.value, 10),
+      swipe_switch: swipeEl.checked,
+      page_wrap: wrapEl.checked,
       auto_relocate: autoEl.checked,
+      app_pages: appPagesEl.value.trim(),
       custom_order: orderEl.value.trim(),
       hidden_apps: hiddenEl.value.trim()
     });
@@ -229,7 +296,11 @@
 
   saveBtn.addEventListener('click', save);
   resetBtn.addEventListener('click', function () {
+    appsPerPageEl.value = '9';
+    swipeEl.checked = true;
+    wrapEl.checked = true;
     autoEl.checked = true;
+    appPagesEl.value = '';
     orderEl.value = '';
     hiddenEl.value = '';
     save();

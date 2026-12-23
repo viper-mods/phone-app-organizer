@@ -1,5 +1,5 @@
-//! Pure, `#![no_std]` phone home screen layout resolver, deduplication,
-//! collision auto-relocation, ordering operations, and persistence codecs.
+//! Pure, `#![no_std]` phone home screen layout resolver, multi-page partitioner,
+//! deduplication, collision auto-relocation, ordering operations, and persistence codecs.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -12,6 +12,15 @@ pub const HASH_HOMESCREEN_DYNAMIC_APP_LIST: u32 = 0x5BB4_C195; // joaat("_homeSc
 pub const CHANNEL_CELLPHONE_CI: u32 = 0xC44A_10D7; // joaat("cellphone") / CELLPHONE CI
 pub const CHANNEL_CELLPHONE_CS: u32 = 0xF8B7_61CE; // CELLPHONE CS
 pub const EV_TYPE_ITEM_FOCUSED: u32 = 0x9847_50E7; // EVENT_FOCUS
+
+/// Default number of apps per phone home screen page (classic 3x3 phone grid).
+pub const DEFAULT_APPS_PER_PAGE: usize = 9;
+/// Maximum number of home screen pages supported.
+pub const MAX_PAGES: usize = 16;
+/// Maximum configurable apps per page (0 means unlimited / single-page mode).
+pub const MAX_APPS_PER_PAGE: usize = 24;
+/// Presets exposed in the in-game Mod Menu (`0` = Off / Single Page).
+pub const APPS_PER_PAGE_PRESETS: &[usize] = &[9, 12, 6, 16, 0];
 
 /// Case-sensitive JOAAT32 hash (matches RAGE `atStringHash`).
 pub const fn joaat(s: &[u8]) -> u32 {
@@ -75,7 +84,6 @@ pub fn classify_path(hashes: &[u32], fallback_slot: u32) -> (u32, u64, bool) {
 
 /// Human-friendly names for known stock GTA VI apps and popular community mod apps.
 pub fn known_app_name(app_id: u32) -> Option<&'static str> {
-    // Stock & common mod app hashes (checked against both lowercase and PascalCase where relevant).
     const KNOWN: &[(u32, &str)] = &[
         (joaat(b"contacts"), "Contacts"),
         (joaat(b"Contacts"), "Contacts"),
@@ -136,6 +144,53 @@ pub fn format_app_name(app_id: u32) -> String {
     }
 }
 
+/// Formats a crisp HUD/menu page indicator such as `"Phone Page 1/3  [1] 2 3  (LB/RB or Q/E)"`.
+pub fn format_page_indicator(active_page: usize, page_count: usize, include_hint: bool) -> String {
+    let total = page_count.max(1);
+    let cur = active_page.min(total - 1);
+    let mut dots = String::new();
+    for p in 0..total {
+        if p > 0 {
+            dots.push(' ');
+        }
+        if p == cur {
+            dots.push_str(&format!("[{}]", p + 1));
+        } else {
+            dots.push_str(&format!("{}", p + 1));
+        }
+    }
+    if include_hint {
+        format!("Phone Page {}/{}  {}  (LB/RB or Q/E)", cur + 1, total, dots)
+    } else {
+        format!("Phone Page {}/{}  {}", cur + 1, total, dots)
+    }
+}
+
+/// Computes the next active page when stepping by `delta` (`-1` or `+1`).
+/// Returns `None` if there is only one page or stepping hits a non-wrapping boundary.
+pub fn step_page(current: usize, page_count: usize, delta: isize, wrap: bool) -> Option<usize> {
+    if page_count <= 1 || delta == 0 {
+        return None;
+    }
+    let cur = current.min(page_count - 1);
+    let next = if delta > 0 {
+        let step = delta as usize;
+        if wrap {
+            (cur + step) % page_count
+        } else {
+            (cur + step).min(page_count - 1)
+        }
+    } else {
+        let step = delta.unsigned_abs();
+        if wrap {
+            (cur + page_count - (step % page_count)) % page_count
+        } else {
+            cur.saturating_sub(step)
+        }
+    };
+    (next != cur).then_some(next)
+}
+
 /// One incoming home-screen tile observed during `OnFullRefresh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IncomingTile {
@@ -150,8 +205,12 @@ pub struct IncomingTile {
 pub struct DiscoveredApp {
     pub app_id: u32,
     pub data_context_key: u64,
-    /// Resolved 0-based slot on the home grid, or `u32::MAX` when hidden.
+    /// Resolved 0-based page index, or `u32::MAX` when hidden.
+    pub page: u32,
+    /// Resolved 0-based slot within its page, or `u32::MAX` when hidden.
     pub slot: u32,
+    /// Resolved 0-based global slot across all visible apps, or `u32::MAX` when hidden.
+    pub global_slot: u32,
     pub requested_slot: u32,
     pub visible: bool,
     pub is_custom: bool,
@@ -169,25 +228,67 @@ pub struct LayoutConfig {
     pub custom_order: Vec<u32>,
     /// Saved hidden `app_id`s.
     pub hidden_apps: Vec<u32>,
+    /// Maximum auto-placed apps per home screen page (`0` = single-page / unlimited).
+    pub apps_per_page: usize,
+    /// Explicit per-app page assignments `(app_id, 0-based page)`.
+    pub page_assignments: Vec<(u32, u32)>,
+    /// Wrap around when switching past the first or last phone page.
+    pub page_wrap: bool,
+    /// Enable in-game LB/RB, Q/E, and left/right edge-swipe page switching while on the phone home screen.
+    pub swipe_switch: bool,
 }
 
-impl Default for LayoutConfig {
-    fn default() -> Self {
+impl LayoutConfig {
+    /// Const constructor for static runtime state initialization.
+    pub const fn default_const() -> Self {
         Self {
             auto_relocate: true,
             custom_order: Vec::new(),
             hidden_apps: Vec::new(),
+            apps_per_page: DEFAULT_APPS_PER_PAGE,
+            page_assignments: Vec::new(),
+            page_wrap: true,
+            swipe_switch: true,
         }
+    }
+
+    /// Returns the explicit 0-based page assignment for `app_id`, if any.
+    pub fn assigned_page(&self, app_id: u32) -> Option<u32> {
+        self.page_assignments
+            .iter()
+            .find(|&&(id, _)| id == app_id)
+            .map(|&(_, p)| p)
+    }
+
+    /// Sanitizes `apps_per_page` into `0..=MAX_APPS_PER_PAGE`.
+    pub fn sanitize_apps_per_page(n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            n.clamp(1, MAX_APPS_PER_PAGE)
+        }
+    }
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self::default_const()
     }
 }
 
 /// Resolved home-screen replay plan and menu snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutResolution {
-    /// Indices into the original `incoming` slice, in the exact order to replay
-    /// `CreateAndInsertUIItem` with sequential slots `0, 1, 2, ...`.
+    /// Indices into the original `incoming` slice for the ACTIVE page only, in the
+    /// exact order to replay `CreateAndInsertUIItem` with sequential slots `0, 1, 2, ...`.
     pub replay_indices: Vec<usize>,
-    /// Deduplicated apps (visible first in slot order, then hidden apps).
+    /// Clamped 0-based active page index (`0..page_count`).
+    pub active_page: usize,
+    /// Total number of non-empty pages (`>= 1` whenever there is at least one visible app).
+    pub page_count: usize,
+    /// Number of visible apps on each page (`page_counts.len() == page_count` when non-empty).
+    pub page_counts: Vec<usize>,
+    /// Deduplicated apps across ALL pages (ordered by page & slot, then hidden apps).
     pub discovered: Vec<DiscoveredApp>,
     /// Number of duplicate `(app_id, data_context_key)` calls dropped.
     pub dedup_dropped: usize,
@@ -195,10 +296,19 @@ pub struct LayoutResolution {
     pub relocated_count: usize,
 }
 
-/// Deduplicates incoming home-screen tiles, applies saved custom order and hidden
-/// filters, automatically relocates colliding/new mod apps into free slots, and
-/// returns the exact replay order.
+/// Resolves the home screen layout for Page 0 (convenience wrapper).
 pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutResolution {
+    resolve_layout_for_page(incoming, cfg, 0)
+}
+
+/// Deduplicates incoming home-screen tiles, applies saved custom order and hidden
+/// filters, automatically relocates colliding/new mod apps into free slots, partitions
+/// visible apps into pages, and returns the exact replay order for `requested_page`.
+pub fn resolve_layout_for_page(
+    incoming: &[IncomingTile],
+    cfg: &LayoutConfig,
+    requested_page: usize,
+) -> LayoutResolution {
     if incoming.is_empty() {
         return LayoutResolution::default();
     }
@@ -237,13 +347,12 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
         visible_indices.push(rescued);
     }
 
-    // 3. Resolve visible tile order & auto-relocate colliding slots.
+    // 3. Resolve global visible tile order & auto-relocate colliding slots.
     let vis_len = visible_indices.len();
     let mut ordered_visible: Vec<(usize, bool)> = Vec::with_capacity(vis_len); // (incoming_idx, relocated)
     let mut relocated_count = 0usize;
 
     if !cfg.custom_order.is_empty() {
-        // Track which visible incoming indices have been placed.
         let mut placed = vec![false; vis_len];
 
         // 3a. Place visible apps that appear in `custom_order`, in saved order.
@@ -256,8 +365,7 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
             }
         }
 
-        // 3b. Place newly discovered / unranked apps (e.g. newly installed Panda Mart / Vice Hustle)
-        // into the next free slots — never overwriting any already-placed slot.
+        // 3b. Place newly discovered / unranked apps into the next free slots.
         let occupied_before_new = ordered_visible.len();
         let mut seen_new_req_slots: Vec<u32> = Vec::new();
         for (pos, &inc_idx) in visible_indices.iter().enumerate() {
@@ -265,8 +373,8 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
                 continue;
             }
             let req = incoming[inc_idx].requested_slot;
-            let collided = (req as usize) < occupied_before_new
-                || seen_new_req_slots.contains(&req);
+            let collided =
+                (req as usize) < occupied_before_new || seen_new_req_slots.contains(&req);
             seen_new_req_slots.push(req);
             let relocated = cfg.auto_relocate && collided;
             if relocated {
@@ -275,9 +383,7 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
             ordered_visible.push((inc_idx, relocated));
         }
     } else if cfg.auto_relocate {
-        // No custom order yet, with auto-relocation ON:
-        // Honor non-colliding `requested_slot`s within `0..vis_len`, and automatically
-        // relocate any colliding or out-of-range tiles into the remaining free slots!
+        // Honor non-colliding `requested_slot`s within `0..vis_len`, and relocate collisions.
         let mut slots: Vec<Option<(usize, bool)>> = vec![None; vis_len];
         let mut overflow: Vec<(usize, bool)> = Vec::new();
 
@@ -307,29 +413,96 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
             ordered_visible.push(entry);
         }
     } else {
-        // Auto-relocate OFF and no custom order: preserve arrival order sequentially.
         for &inc_idx in &visible_indices {
             ordered_visible.push((inc_idx, false));
         }
     }
 
-    // 4. Build replay indices & discovered snapshot.
-    let mut replay_indices = Vec::with_capacity(ordered_visible.len());
-    let mut discovered = Vec::with_capacity(ordered_visible.len() + hidden_indices.len());
+    // 4. Partition visible apps into pages.
+    let apps_per_page = LayoutConfig::sanitize_apps_per_page(cfg.apps_per_page);
+    let mut buckets: Vec<Vec<(usize, bool, usize)>> = Vec::new();
 
-    for (slot, (inc_idx, relocated)) in ordered_visible.into_iter().enumerate() {
-        let tile = incoming[inc_idx];
-        replay_indices.push(inc_idx);
-        discovered.push(DiscoveredApp {
-            app_id: tile.app_id,
-            data_context_key: tile.data_context_key,
-            slot: slot as u32,
-            requested_slot: tile.requested_slot,
-            visible: true,
-            is_custom: tile.is_custom,
-            relocated,
-            label: format_app_name(tile.app_id),
-        });
+    if apps_per_page == 0 && cfg.page_assignments.is_empty() {
+        // Single-page mode: all visible apps on Page 0.
+        let mut page0 = Vec::with_capacity(ordered_visible.len());
+        for (global_slot, (inc_idx, relocated)) in ordered_visible.into_iter().enumerate() {
+            page0.push((inc_idx, relocated, global_slot));
+        }
+        if !page0.is_empty() {
+            buckets.push(page0);
+        }
+    } else {
+        let effective_cap = if apps_per_page == 0 {
+            usize::MAX
+        } else {
+            apps_per_page
+        };
+
+        // Pre-count explicitly assigned apps per page so auto-placed apps respect each page's capacity.
+        let mut page_load = [0usize; MAX_PAGES];
+        for &(inc_idx, _) in &ordered_visible {
+            if let Some(p) = cfg.assigned_page(incoming[inc_idx].app_id) {
+                let p_idx = (p as usize).min(MAX_PAGES - 1);
+                page_load[p_idx] += 1;
+            }
+        }
+
+        let mut raw_buckets: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); MAX_PAGES];
+        for (global_slot, (inc_idx, relocated)) in ordered_visible.into_iter().enumerate() {
+            let app_id = incoming[inc_idx].app_id;
+            let target_page = if let Some(p) = cfg.assigned_page(app_id) {
+                (p as usize).min(MAX_PAGES - 1)
+            } else {
+                let mut chosen = MAX_PAGES - 1;
+                for (p_idx, load) in page_load.iter_mut().enumerate() {
+                    if *load < effective_cap {
+                        *load += 1;
+                        chosen = p_idx;
+                        break;
+                    }
+                }
+                chosen
+            };
+            raw_buckets[target_page].push((inc_idx, relocated, global_slot));
+        }
+
+        // Compact away empty pages so the player never lands on a blank phone screen.
+        for b in raw_buckets {
+            if !b.is_empty() {
+                buckets.push(b);
+            }
+        }
+    }
+
+    let page_count = buckets.len().max(1);
+    let active_page = requested_page.min(page_count - 1);
+    let page_counts: Vec<usize> = buckets.iter().map(|b| b.len()).collect();
+
+    // 5. Build active-page replay indices & full discovered snapshot across all pages.
+    let replay_indices: Vec<usize> = buckets
+        .get(active_page)
+        .map(|b| b.iter().map(|&(inc_idx, _, _)| inc_idx).collect())
+        .unwrap_or_default();
+
+    let total_visible: usize = buckets.iter().map(|b| b.len()).sum();
+    let mut discovered = Vec::with_capacity(total_visible + hidden_indices.len());
+
+    for (page_idx, bucket) in buckets.iter().enumerate() {
+        for (slot_in_page, &(inc_idx, relocated, global_slot)) in bucket.iter().enumerate() {
+            let tile = incoming[inc_idx];
+            discovered.push(DiscoveredApp {
+                app_id: tile.app_id,
+                data_context_key: tile.data_context_key,
+                page: page_idx as u32,
+                slot: slot_in_page as u32,
+                global_slot: global_slot as u32,
+                requested_slot: tile.requested_slot,
+                visible: true,
+                is_custom: tile.is_custom,
+                relocated,
+                label: format_app_name(tile.app_id),
+            });
+        }
     }
 
     for inc_idx in hidden_indices {
@@ -337,7 +510,9 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
         discovered.push(DiscoveredApp {
             app_id: tile.app_id,
             data_context_key: tile.data_context_key,
+            page: u32::MAX,
             slot: u32::MAX,
+            global_slot: u32::MAX,
             requested_slot: tile.requested_slot,
             visible: false,
             is_custom: tile.is_custom,
@@ -348,6 +523,9 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
 
     LayoutResolution {
         replay_indices,
+        active_page,
+        page_count,
+        page_counts,
         discovered,
         dedup_dropped,
         relocated_count,
@@ -355,20 +533,12 @@ pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutRe
 }
 
 impl LayoutConfig {
-    /// Materializes the current discovered visible app order into `custom_order`
-    /// if `custom_order` does not yet contain all discovered visible apps.
+    /// Materializes the current discovered app order into `custom_order`
+    /// if `custom_order` does not yet contain all discovered apps.
     pub fn sync_order_from_discovered(&mut self, discovered: &[DiscoveredApp]) {
-        if self.custom_order.is_empty() {
-            for app in discovered {
-                if !self.custom_order.contains(&app.app_id) {
-                    self.custom_order.push(app.app_id);
-                }
-            }
-        } else {
-            for app in discovered {
-                if !self.custom_order.contains(&app.app_id) {
-                    self.custom_order.push(app.app_id);
-                }
+        for app in discovered {
+            if !self.custom_order.contains(&app.app_id) {
+                self.custom_order.push(app.app_id);
             }
         }
     }
@@ -407,7 +577,7 @@ impl LayoutConfig {
         true
     }
 
-    /// Moves `app_id` to slot 0 (top of the home grid).
+    /// Moves `app_id` to slot 0 (top of the home grid / Page 1).
     /// Returns `true` if the order changed.
     pub fn move_to_top(&mut self, app_id: u32, discovered: &[DiscoveredApp]) -> bool {
         if app_id == 0 {
@@ -417,12 +587,96 @@ impl LayoutConfig {
         let Some(pos) = self.custom_order.iter().position(|&id| id == app_id) else {
             return false;
         };
-        if pos == 0 {
+        let mut changed = false;
+        if pos > 0 {
+            let id = self.custom_order.remove(pos);
+            self.custom_order.insert(0, id);
+            changed = true;
+        }
+        if self.assigned_page(app_id).is_some_and(|p| p != 0) {
+            self.set_app_page(app_id, 0);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Explicitly assigns `app_id` to 0-based `page` (clamped to `0..MAX_PAGES`).
+    pub fn set_app_page(&mut self, app_id: u32, page: u32) -> bool {
+        if app_id == 0 {
             return false;
         }
-        let id = self.custom_order.remove(pos);
-        self.custom_order.insert(0, id);
-        true
+        let clamped = page.min((MAX_PAGES - 1) as u32);
+        if let Some(entry) = self.page_assignments.iter_mut().find(|(id, _)| *id == app_id) {
+            if entry.1 == clamped {
+                return false;
+            }
+            entry.1 = clamped;
+            true
+        } else {
+            self.page_assignments.push((app_id, clamped));
+            true
+        }
+    }
+
+    /// Removes any explicit page assignment for `app_id` so it auto-flows by `apps_per_page`.
+    pub fn clear_app_page(&mut self, app_id: u32) -> bool {
+        if let Some(pos) = self.page_assignments.iter().position(|&(id, _)| id == app_id) {
+            self.page_assignments.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves `app_id` to the next page (`current_page + 1`), creating a new page if needed
+    /// (up to `MAX_PAGES`). Returns `Some(new_0based_page)` on success, or `None` if the app
+    /// is already alone on the last page or at `MAX_PAGES - 1`.
+    pub fn move_to_next_page(&mut self, app_id: u32, discovered: &[DiscoveredApp]) -> Option<u32> {
+        if app_id == 0 {
+            return None;
+        }
+        let current = discovered
+            .iter()
+            .find(|a| a.app_id == app_id && a.visible)
+            .map(|a| a.page)?;
+        let next = current.saturating_add(1);
+        if (next as usize) >= MAX_PAGES {
+            return None;
+        }
+        let max_page = discovered
+            .iter()
+            .filter(|a| a.visible)
+            .map(|a| a.page)
+            .max()
+            .unwrap_or(0);
+        let apps_on_current = discovered
+            .iter()
+            .filter(|a| a.visible && a.page == current)
+            .count();
+        // Don't create a pointless new page if this app is already the sole occupant of the last page.
+        if current == max_page && apps_on_current <= 1 {
+            return None;
+        }
+        self.set_app_page(app_id, next);
+        Some(next)
+    }
+
+    /// Moves `app_id` to the previous page (`current_page - 1`).
+    /// Returns `Some(new_0based_page)` on success, or `None` if already on Page 1.
+    pub fn move_to_prev_page(&mut self, app_id: u32, discovered: &[DiscoveredApp]) -> Option<u32> {
+        if app_id == 0 {
+            return None;
+        }
+        let current = discovered
+            .iter()
+            .find(|a| a.app_id == app_id && a.visible)
+            .map(|a| a.page)?;
+        if current == 0 {
+            return None;
+        }
+        let prev = current - 1;
+        self.set_app_page(app_id, prev);
+        Some(prev)
     }
 
     /// Toggles hidden state for `app_id`. Returns `true` if the app is now hidden.
@@ -444,12 +698,29 @@ impl LayoutConfig {
         self.hidden_apps.contains(&app_id)
     }
 
-    /// Clears custom slot order and hidden apps, restoring stock order.
-    /// Preserves `auto_relocate`.
+    /// Clears custom slot order, hidden apps, and per-app page assignments, restoring stock layout.
+    /// Preserves `auto_relocate`, `apps_per_page`, `page_wrap`, and `swipe_switch`.
     pub fn reset(&mut self) {
         self.custom_order.clear();
         self.hidden_apps.clear();
+        self.page_assignments.clear();
     }
+}
+
+fn parse_app_token(t: &str) -> Option<u32> {
+    let t = t.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else if t.bytes().all(|b| b.is_ascii_digit()) {
+        t.parse::<u32>().ok()
+    } else {
+        let h = joaat(t.as_bytes());
+        (h != 0).then_some(h)
+    };
+    parsed.filter(|&id| id != 0)
 }
 
 /// Encodes a slice of `u32` app IDs as a comma-separated hex string (e.g. `"0x5af9e133,0x8e8b4a97"`).
@@ -469,23 +740,55 @@ pub fn encode_hex_list(ids: &[u32]) -> String {
 pub fn decode_hex_list(raw: &str) -> Vec<u32> {
     let mut out = Vec::new();
     for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if let Some(id) = parse_app_token(token) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Encodes explicit `(app_id, 0-based page)` assignments as `"0x5af9e133:2,0x8e8b4a97:3"`
+/// (1-based page numbers for human readability in TOML and Launcher UI).
+pub fn encode_page_assignments(entries: &[(u32, u32)]) -> String {
+    let mut out = String::new();
+    for (i, &(id, page0)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let page1 = (page0 as usize).min(MAX_PAGES - 1) + 1;
+        out.push_str(&format!("{id:#010x}:{page1}"));
+    }
+    out
+}
+
+/// Decodes `"<app_id_or_name>:<1-based page>"` pairs (also accepting `=` as separator),
+/// ignoring malformed entries and keeping the last assignment if an app appears more than once.
+pub fn decode_page_assignments(raw: &str) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
         let t = token.trim();
         if t.is_empty() {
             continue;
         }
-        let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()
-        } else if t.bytes().all(|b| b.is_ascii_digit()) {
-            t.parse::<u32>().ok()
-        } else {
-            // Allow typing an app name in launcher UI (hashed with JOAAT).
-            let h = joaat(t.as_bytes());
-            (h != 0).then_some(h)
+        let Some((lhs, rhs)) = t.split_once(':').or_else(|| t.split_once('=')) else {
+            continue;
         };
-        if let Some(id) = parsed {
-            if id != 0 && !out.contains(&id) {
-                out.push(id);
-            }
+        let Some(app_id) = parse_app_token(lhs) else {
+            continue;
+        };
+        let Ok(page1) = rhs.trim().parse::<usize>() else {
+            continue;
+        };
+        if page1 == 0 {
+            continue;
+        }
+        let page0 = (page1 - 1).min(MAX_PAGES - 1) as u32;
+        if let Some(existing) = out.iter_mut().find(|(id, _)| *id == app_id) {
+            existing.1 = page0;
+        } else {
+            out.push((app_id, page0));
         }
     }
     out
@@ -504,10 +807,20 @@ mod tests {
         }
     }
 
+    fn single_page_cfg() -> LayoutConfig {
+        LayoutConfig {
+            apps_per_page: 0,
+            ..LayoutConfig::default()
+        }
+    }
+
     #[test]
     fn joaat_matches_verified_game_hashes() {
         assert_eq!(joaat(b"UiHomeScreenApp"), HASH_UI_HOMESCREEN_APP);
-        assert_eq!(joaat(b"_homeScreenDynamicAppList"), HASH_HOMESCREEN_DYNAMIC_APP_LIST);
+        assert_eq!(
+            joaat(b"_homeScreenDynamicAppList"),
+            HASH_HOMESCREEN_DYNAMIC_APP_LIST
+        );
         assert_eq!(joaat(b"customradio"), joaat(b"customradio"));
     }
 
@@ -524,10 +837,11 @@ mod tests {
         assert_eq!(res.dedup_dropped, 1);
         assert_eq!(res.replay_indices, vec![0, 1, 3]);
         assert_eq!(res.discovered.len(), 3);
+        assert_eq!(res.page_count, 1);
     }
 
     #[test]
-    fn auto_relocates_colliding_panda_mart_and_vice_hustle() {
+    fn auto_relocates_colliding_panda_mart_and_vice_hustle_single_and_multipage() {
         let panda = joaat(b"PandaMartRoot");
         let vice = joaat(b"ViceHustleRoot");
 
@@ -539,21 +853,38 @@ mod tests {
         incoming.push(tile(panda, 0xAAAA, 8, true));
         incoming.push(tile(vice, 0xBBBB, 8, true)); // collides with Panda Mart on slot 8!
 
+        // Default multi-page (9 apps per page): Page 1 gets 8 stock + Panda Mart, Page 2 gets Vice Hustle!
         let cfg = LayoutConfig::default();
         assert!(cfg.auto_relocate);
-        let res = resolve_layout(&incoming, &cfg);
+        assert_eq!(cfg.apps_per_page, 9);
 
-        assert_eq!(res.replay_indices.len(), 10);
-        assert_eq!(res.relocated_count, 1);
-        assert_eq!(res.discovered[8].app_id, panda);
-        assert_eq!(res.discovered[8].slot, 8);
-        assert!(!res.discovered[8].relocated);
-        assert_eq!(res.discovered[8].label, "Panda Mart");
+        let res_p0 = resolve_layout_for_page(&incoming, &cfg, 0);
+        assert_eq!(res_p0.page_count, 2);
+        assert_eq!(res_p0.page_counts, vec![9, 1]);
+        assert_eq!(res_p0.replay_indices.len(), 9);
+        assert_eq!(res_p0.relocated_count, 1);
+        assert_eq!(res_p0.discovered[8].app_id, panda);
+        assert_eq!(res_p0.discovered[8].page, 0);
+        assert_eq!(res_p0.discovered[8].slot, 8);
+        assert!(!res_p0.discovered[8].relocated);
+        assert_eq!(res_p0.discovered[8].label, "Panda Mart");
 
-        assert_eq!(res.discovered[9].app_id, vice);
-        assert_eq!(res.discovered[9].slot, 9);
-        assert!(res.discovered[9].relocated);
-        assert_eq!(res.discovered[9].label, "Vice Hustle");
+        assert_eq!(res_p0.discovered[9].app_id, vice);
+        assert_eq!(res_p0.discovered[9].page, 1);
+        assert_eq!(res_p0.discovered[9].slot, 0);
+        assert_eq!(res_p0.discovered[9].global_slot, 9);
+        assert!(res_p0.discovered[9].relocated);
+        assert_eq!(res_p0.discovered[9].label, "Vice Hustle");
+
+        // Page 2 replays only Vice Hustle (incoming index 9).
+        let res_p1 = resolve_layout_for_page(&incoming, &cfg, 1);
+        assert_eq!(res_p1.active_page, 1);
+        assert_eq!(res_p1.replay_indices, vec![9]);
+
+        // Single-page mode (`apps_per_page = 0`) keeps all 10 on Page 1.
+        let res_single = resolve_layout(&incoming, &single_page_cfg());
+        assert_eq!(res_single.page_count, 1);
+        assert_eq!(res_single.replay_indices.len(), 10);
     }
 
     #[test]
@@ -570,11 +901,12 @@ mod tests {
             tile(vice, 4, 2, true), // collides with slot 2
         ];
 
-        // User previously moved Panda Mart to slot 0, then installed Vice Hustle.
+        // Simulates a v0.1.0 saved config (no page_assignments, default apps_per_page).
         let cfg = LayoutConfig {
             auto_relocate: true,
             custom_order: vec![panda, stock_a, stock_b],
             hidden_apps: Vec::new(),
+            ..LayoutConfig::default()
         };
 
         let res = resolve_layout(&incoming, &cfg);
@@ -583,6 +915,113 @@ mod tests {
         assert_eq!(res.discovered[0].app_id, panda);
         assert_eq!(res.discovered[3].app_id, vice);
         assert!(res.discovered[3].relocated);
+    }
+
+    #[test]
+    fn multi_page_auto_pagination_across_three_pages() {
+        // 15 apps with 6 per page -> Page 1 (6), Page 2 (6), Page 3 (3).
+        let incoming: Vec<IncomingTile> = (0..15u32)
+            .map(|i| tile(0x2000 + i, 2000 + i as u64, i, i >= 9))
+            .collect();
+        let cfg = LayoutConfig {
+            apps_per_page: 6,
+            ..LayoutConfig::default()
+        };
+
+        let p0 = resolve_layout_for_page(&incoming, &cfg, 0);
+        assert_eq!(p0.page_count, 3);
+        assert_eq!(p0.page_counts, vec![6, 6, 3]);
+        assert_eq!(p0.active_page, 0);
+        assert_eq!(p0.replay_indices, vec![0, 1, 2, 3, 4, 5]);
+
+        let p1 = resolve_layout_for_page(&incoming, &cfg, 1);
+        assert_eq!(p1.active_page, 1);
+        assert_eq!(p1.replay_indices, vec![6, 7, 8, 9, 10, 11]);
+
+        let p2 = resolve_layout_for_page(&incoming, &cfg, 2);
+        assert_eq!(p2.active_page, 2);
+        assert_eq!(p2.replay_indices, vec![12, 13, 14]);
+
+        // Out-of-range page request clamps safely to last page.
+        let p99 = resolve_layout_for_page(&incoming, &cfg, 99);
+        assert_eq!(p99.active_page, 2);
+        assert_eq!(p99.replay_indices, vec![12, 13, 14]);
+    }
+
+    #[test]
+    fn intentional_page_spread_even_with_few_apps() {
+        // Only 4 apps, well under 9 per page, but user puts 2 mod apps on Page 2!
+        let incoming = [
+            tile(0xA, 1, 0, false),
+            tile(0xB, 2, 1, false),
+            tile(0xC, 3, 2, true),
+            tile(0xD, 4, 3, true),
+        ];
+        let mut cfg = LayoutConfig::default();
+        let initial = resolve_layout(&incoming, &cfg);
+        assert_eq!(initial.page_count, 1);
+
+        // Move 0xC to next page (Page 2).
+        assert_eq!(cfg.move_to_next_page(0xC, &initial.discovered), Some(1));
+        let after_c = resolve_layout_for_page(&incoming, &cfg, 1);
+        assert_eq!(after_c.page_count, 2);
+        assert_eq!(after_c.page_counts, vec![3, 1]);
+        assert_eq!(after_c.replay_indices, vec![2]); // 0xC alone on Page 2
+
+        // Moving 0xC further when it's already alone on the last page is a no-op (no empty page).
+        assert_eq!(cfg.move_to_next_page(0xC, &after_c.discovered), None);
+
+        // Move 0xD to Page 2 as well.
+        assert_eq!(cfg.move_to_next_page(0xD, &after_c.discovered), Some(1));
+        let after_d = resolve_layout_for_page(&incoming, &cfg, 1);
+        assert_eq!(after_d.page_count, 2);
+        assert_eq!(after_d.page_counts, vec![2, 2]);
+        assert_eq!(after_d.replay_indices, vec![2, 3]);
+
+        // Now 0xD can move to Page 3 because Page 2 has 2 apps!
+        assert_eq!(cfg.move_to_next_page(0xD, &after_d.discovered), Some(2));
+        let after_p3 = resolve_layout_for_page(&incoming, &cfg, 2);
+        assert_eq!(after_p3.page_count, 3);
+        assert_eq!(after_p3.page_counts, vec![2, 1, 1]);
+        assert_eq!(after_p3.replay_indices, vec![3]);
+
+        // Move 0xD back to Page 2 -> Page 3 disappears cleanly.
+        assert_eq!(cfg.move_to_prev_page(0xD, &after_p3.discovered), Some(1));
+        let back_p2 = resolve_layout_for_page(&incoming, &cfg, 2);
+        assert_eq!(back_p2.page_count, 2);
+        assert_eq!(back_p2.active_page, 1); // clamped from 2 -> 1
+        assert_eq!(back_p2.replay_indices, vec![2, 3]);
+    }
+
+    #[test]
+    fn step_page_wrapping_and_clamping() {
+        // Single page never steps.
+        assert_eq!(step_page(0, 1, 1, true), None);
+        assert_eq!(step_page(0, 1, -1, true), None);
+
+        // Wrapping ON across 3 pages.
+        assert_eq!(step_page(0, 3, 1, true), Some(1));
+        assert_eq!(step_page(2, 3, 1, true), Some(0));
+        assert_eq!(step_page(0, 3, -1, true), Some(2));
+        assert_eq!(step_page(1, 3, -1, true), Some(0));
+
+        // Wrapping OFF across 3 pages.
+        assert_eq!(step_page(0, 3, -1, false), None);
+        assert_eq!(step_page(2, 3, 1, false), None);
+        assert_eq!(step_page(0, 3, 1, false), Some(1));
+        assert_eq!(step_page(2, 3, -1, false), Some(1));
+    }
+
+    #[test]
+    fn page_indicator_formatting() {
+        assert_eq!(
+            format_page_indicator(0, 3, false),
+            "Phone Page 1/3  [1] 2 3"
+        );
+        assert_eq!(
+            format_page_indicator(1, 3, true),
+            "Phone Page 2/3  1 [2] 3  (LB/RB or Q/E)"
+        );
     }
 
     #[test]
@@ -632,6 +1071,7 @@ mod tests {
         assert!(!res.discovered[2].visible);
         assert_eq!(res.discovered[2].app_id, 0x20);
         assert_eq!(res.discovered[2].slot, u32::MAX);
+        assert_eq!(res.discovered[2].page, u32::MAX);
 
         // Hide remaining apps -> safety guard keeps at least 1 visible.
         assert!(cfg.toggle_hidden(0x10));
@@ -646,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn persistence_round_trip() {
+    fn persistence_round_trip_and_v010_backwards_compat() {
         let ids = vec![0x5AF9_E133, 0x8E8B_4A97, joaat(b"PandaMartRoot")];
         let encoded = encode_hex_list(&ids);
         let decoded = decode_hex_list(&encoded);
@@ -656,18 +1096,44 @@ mod tests {
         let messy = " 0x5af9e133 , 0x5AF9E133 ; contacts  , 42 ";
         let parsed = decode_hex_list(messy);
         assert_eq!(parsed, vec![0x5AF9_E133, joaat(b"contacts"), 42]);
+
+        // Page assignment round-trip (1-based external format <-> 0-based internal).
+        let pages = vec![(0x5AF9_E133, 1), (joaat(b"PandaMartRoot"), 2)];
+        let enc_pages = encode_page_assignments(&pages);
+        assert!(enc_pages.contains(":2"));
+        assert!(enc_pages.contains(":3"));
+        assert_eq!(decode_page_assignments(&enc_pages), pages);
+
+        // Mixed names, `=` separator, duplicate override (last wins), invalid entries ignored.
+        let messy_pages = "PandaMartRoot:2, contacts=3, PandaMartRoot:4, badtoken, zero:0";
+        let dec_pages = decode_page_assignments(messy_pages);
+        assert_eq!(
+            dec_pages,
+            vec![(joaat(b"PandaMartRoot"), 3), (joaat(b"contacts"), 2)]
+        );
+
+        // Backwards compatibility: empty page_assignments string (v0.1.0 config) decodes cleanly.
+        assert!(decode_page_assignments("").is_empty());
     }
 
     #[test]
-    fn reset_restores_stock_order_and_keeps_auto_relocate() {
+    fn reset_restores_stock_order_and_pages_keeps_preferences() {
         let mut cfg = LayoutConfig {
             auto_relocate: false,
             custom_order: vec![0x3, 0x1, 0x2],
             hidden_apps: vec![0x2],
+            apps_per_page: 6,
+            page_assignments: vec![(0x3, 1)],
+            page_wrap: false,
+            swipe_switch: false,
         };
         cfg.reset();
         assert!(cfg.custom_order.is_empty());
         assert!(cfg.hidden_apps.is_empty());
+        assert!(cfg.page_assignments.is_empty());
         assert!(!cfg.auto_relocate);
+        assert_eq!(cfg.apps_per_page, 6);
+        assert!(!cfg.page_wrap);
+        assert!(!cfg.swipe_switch);
     }
 }

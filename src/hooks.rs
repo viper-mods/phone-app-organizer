@@ -16,6 +16,10 @@ use crate::layout::{DiscoveredApp, LayoutConfig};
 pub struct OrganizerState {
     pub config: LayoutConfig,
     pub discovered: Vec<DiscoveredApp>,
+    pub active_page: usize,
+    pub page_count: usize,
+    pub page_counts: Vec<usize>,
+    pub active_page_apps: Vec<u32>,
     pub last_relocated_count: usize,
     pub last_dedup_dropped: usize,
     pub refresh_count: u64,
@@ -26,12 +30,12 @@ pub struct OrganizerState {
 impl OrganizerState {
     const fn new() -> Self {
         Self {
-            config: LayoutConfig {
-                auto_relocate: true,
-                custom_order: Vec::new(),
-                hidden_apps: Vec::new(),
-            },
+            config: LayoutConfig::default_const(),
             discovered: Vec::new(),
+            active_page: 0,
+            page_count: 1,
+            page_counts: Vec::new(),
+            active_page_apps: Vec::new(),
             last_relocated_count: 0,
             last_dedup_dropped: 0,
             refresh_count: 0,
@@ -44,15 +48,33 @@ impl OrganizerState {
 pub static STATE: Mutex<OrganizerState> = Mutex::new(OrganizerState::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FOCUSED_APP_ID: AtomicU32 = AtomicU32::new(0);
+static ON_HOME_SCREEN: AtomicBool = AtomicBool::new(false);
+static HOME_REFRESH_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// Returns the most recently focused `_cellphoneAppId` (lock-free).
 pub fn focused_app_id() -> u32 {
     FOCUSED_APP_ID.load(Ordering::Acquire)
 }
 
+/// Returns `true` when the player is currently viewing the phone home screen.
+pub fn is_on_home_screen() -> bool {
+    ON_HOME_SCREEN.load(Ordering::Acquire)
+}
+
+/// Updates whether the player is currently viewing the phone home screen.
+pub fn set_on_home_screen(active: bool) {
+    ON_HOME_SCREEN.store(active, Ordering::Release);
+}
+
+/// Monotonic counter incremented every time `UiHomeScreenApp._homeScreenDynamicAppList` refreshes.
+pub fn home_refresh_epoch() -> u32 {
+    HOME_REFRESH_EPOCH.load(Ordering::Acquire)
+}
+
 /// Deactivates hook processing on hot-reload unload (hooks become pure pass-throughs).
 pub fn deactivate() {
     ACTIVE.store(false, Ordering::Release);
+    ON_HOME_SCREEN.store(false, Ordering::Release);
 }
 
 /// Returns `true` if our hooks are currently active.
@@ -74,8 +96,9 @@ mod imp {
     };
 
     use crate::layout::{
-        classify_path, resolve_layout, IncomingTile, CHANNEL_CELLPHONE_CI, CHANNEL_CELLPHONE_CS,
-        EV_TYPE_ITEM_FOCUSED, HASH_HOMESCREEN_DYNAMIC_APP_LIST, HASH_UI_HOMESCREEN_APP,
+        classify_path, resolve_layout_for_page, IncomingTile, CHANNEL_CELLPHONE_CI,
+        CHANNEL_CELLPHONE_CS, EV_TYPE_ITEM_FOCUSED, HASH_HOMESCREEN_DYNAMIC_APP_LIST,
+        HASH_UI_HOMESCREEN_APP,
     };
 
     // =========================================================================
@@ -528,13 +551,25 @@ mod imp {
             let incoming: Vec<IncomingTile> = buffered.iter().map(|t| t.incoming).collect();
             let resolution = {
                 let mut st = STATE.lock();
-                let res = resolve_layout(&incoming, &st.config);
+                let res = resolve_layout_for_page(&incoming, &st.config, st.active_page);
+                st.active_page = res.active_page;
+                st.page_count = res.page_count;
+                st.page_counts = res.page_counts.clone();
+                st.active_page_apps = res
+                    .discovered
+                    .iter()
+                    .filter(|a| a.visible && a.page as usize == res.active_page)
+                    .map(|a| a.app_id)
+                    .collect();
                 st.discovered = res.discovered.clone();
                 st.last_relocated_count = res.relocated_count;
                 st.last_dedup_dropped = res.dedup_dropped;
                 st.refresh_count = st.refresh_count.saturating_add(1);
                 res
             };
+
+            ON_HOME_SCREEN.store(true, Ordering::Release);
+            HOME_REFRESH_EPOCH.fetch_add(1, Ordering::AcqRel);
 
             let create_orig = ORIG_CREATE_ITEM.load(Ordering::Acquire);
             if create_orig != 0 {
@@ -628,6 +663,7 @@ mod imp {
             if let Some(ev) = read_mem::<UiScriptEvent>(event_ptr) {
                 if ev.event_hash == EV_TYPE_ITEM_FOCUSED && ev.hash_param != 0 {
                     FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
+                    ON_HOME_SCREEN.store(true, Ordering::Release);
                 }
             }
         }
