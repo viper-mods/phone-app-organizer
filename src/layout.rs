@@ -17,14 +17,14 @@ pub const EV_TYPE_ITEM_SELECTED: u32 = 0xB841_988C; // EVENT_SELECT
 pub const EV_TYPE_APP_LAUNCHED: u32 = 0xE15D_E0A1; // EVENT_LAUNCH
 pub const EV_TYPE_PHONE_EXITED: u32 = 0xDE4D_21CB; // EVENT_EXIT
 
-/// Default number of apps per phone home screen page (classic 3x3 phone grid).
-pub const DEFAULT_APPS_PER_PAGE: usize = 9;
+/// Default number of apps per phone home screen page (3x4 phone grid, fits stock + popular mod apps on Page 1).
+pub const DEFAULT_APPS_PER_PAGE: usize = 12;
 /// Maximum number of home screen pages supported.
 pub const MAX_PAGES: usize = 16;
 /// Maximum configurable apps per page (0 means unlimited / single-page mode).
 pub const MAX_APPS_PER_PAGE: usize = 24;
 /// Presets exposed in the in-game Mod Menu (`0` = Off / Single Page).
-pub const APPS_PER_PAGE_PRESETS: &[usize] = &[9, 12, 6, 16, 0];
+pub const APPS_PER_PAGE_PRESETS: &[usize] = &[12, 9, 6, 16, 0];
 
 /// Case-sensitive JOAAT32 hash (matches RAGE `atStringHash`).
 pub const fn joaat(s: &[u8]) -> u32 {
@@ -243,6 +243,125 @@ pub fn remap_event_slot(
     let entry = active_slots[visual_slot as usize];
     let real = entry.requested_slot as i32;
     (real != visual_slot).then_some(real)
+}
+
+/// Pending launch remapping saved when `EVENT_SELECT` closes `on_home_screen`.
+///
+/// Why this exists: custom VISE apps (such as Panda Mart and Trap App) open directly on
+/// `EVENT_SELECT` (`0xB841_988C`) without ever emitting `EVENT_LAUNCH` (`0xE15D_E0A1`).
+/// Therefore `EVENT_SELECT` MUST immediately set `on_home_screen = false` so `SwipePoller`
+/// does not trigger `trigger_home_refresh()` over the opened custom app and `PushEvent` does
+/// not remap the custom app's own internal list items. Meanwhile, stock apps emit
+/// `EVENT_LAUNCH` right after `EVENT_SELECT`, so we preserve the pending `(visual_slot,
+/// real_slot, hash_param)` for one `EVENT_LAUNCH` handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingLaunch {
+    pub active: bool,
+    pub visual_slot: i32,
+    pub real_slot: i32,
+    pub hash_param: u32,
+}
+
+impl PendingLaunch {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            visual_slot: -1,
+            real_slot: -1,
+            hash_param: 0,
+        }
+    }
+
+    /// Consumes a matching pending launch for `EVENT_LAUNCH`, returning `Some(real_slot)`
+    /// if `int_param` should be rewritten.
+    pub fn consume_for_launch(&mut self, visual_slot: i32, hash_param: u32) -> Option<i32> {
+        if !self.active {
+            return None;
+        }
+        let matches = (visual_slot >= 0 && visual_slot == self.visual_slot)
+            || (hash_param != 0 && hash_param == self.hash_param);
+        self.active = false;
+        if matches && self.real_slot >= 0 && self.real_slot != visual_slot {
+            Some(self.real_slot)
+        } else {
+            None
+        }
+    }
+}
+
+/// Outcome of processing one cellphone `PushEvent` through [`resolve_push_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushEventOutcome {
+    /// Updated `on_home_screen` state after this event.
+    pub on_home_screen: bool,
+    /// If `Some(real_slot)`, rewrite `UiScriptEvent.int_param` in-place to `real_slot`
+    /// for the `orig_fn` call and restore immediately afterward.
+    pub remap_int_param: Option<i32>,
+    /// Whether `FOCUSED_APP_ID` / `FOCUSED_SLOT` should be updated from this event.
+    pub update_focus: bool,
+    /// Whether `hash_param` should be recorded as a known home-screen app hash.
+    pub record_home_hash: bool,
+}
+
+/// Pure, unit-tested state transition for `UIScriptEventMgr::PushEvent` on cellphone channels.
+pub fn resolve_push_event(
+    event_hash: u32,
+    int_param: i32,
+    hash_param: u32,
+    mut on_home_screen: bool,
+    is_known_home_hash: bool,
+    active_slots: &[ActiveSlotMapping],
+    pending_launch: &mut PendingLaunch,
+) -> PushEventOutcome {
+    let mut update_focus = false;
+    let mut record_home_hash = false;
+    let mut remap_int_param = None;
+
+    if event_hash == EV_TYPE_ITEM_FOCUSED {
+        if on_home_screen {
+            record_home_hash = true;
+            update_focus = true;
+            pending_launch.active = false;
+        } else if is_known_home_hash {
+            on_home_screen = true;
+            update_focus = true;
+            pending_launch.active = false;
+        }
+    }
+
+    if on_home_screen && is_home_tile_event(event_hash) {
+        remap_int_param = remap_event_slot(int_param, hash_param, active_slots);
+    } else if event_hash == EV_TYPE_APP_LAUNCHED {
+        // Stock app `EVENT_LAUNCH` arriving right after `EVENT_SELECT` cleared `on_home_screen`.
+        remap_int_param = pending_launch.consume_for_launch(int_param, hash_param);
+    }
+
+    if event_hash == EV_TYPE_ITEM_SELECTED && on_home_screen {
+        // Immediately leave home-screen mode on `EVENT_SELECT` so custom VISE apps (Panda Mart,
+        // Trap App) that open on `EVENT_SELECT` without firing `EVENT_LAUNCH` are never
+        // overwritten by `SwipePoller` refreshes or have their own UI events remapped.
+        if let Some(real_slot) = remap_int_param {
+            *pending_launch = PendingLaunch {
+                active: true,
+                visual_slot: int_param,
+                real_slot,
+                hash_param,
+            };
+        } else {
+            pending_launch.active = false;
+        }
+        on_home_screen = false;
+    } else if event_hash == EV_TYPE_APP_LAUNCHED || event_hash == EV_TYPE_PHONE_EXITED {
+        pending_launch.active = false;
+        on_home_screen = false;
+    }
+
+    PushEventOutcome {
+        on_home_screen,
+        remap_int_param,
+        update_focus,
+        record_home_hash,
+    }
 }
 
 /// Minimum interval (ms) between consecutive page switches.
@@ -1068,8 +1187,11 @@ mod tests {
         incoming.push(tile(panda, 0xAAAA, 8, true));
         incoming.push(tile(vice, 0xBBBB, 8, true)); // collides with Panda Mart on slot 8!
 
-        // Default multi-page (9 apps per page): Page 1 gets 8 stock + Panda Mart, Page 2 gets Vice Hustle!
-        let cfg = LayoutConfig::default();
+        // Explicit 9 apps per page: Page 1 gets 8 stock + Panda Mart, Page 2 gets Vice Hustle!
+        let cfg = LayoutConfig {
+            apps_per_page: 9,
+            ..LayoutConfig::default()
+        };
         assert!(cfg.auto_relocate);
         assert_eq!(cfg.apps_per_page, 9);
 
@@ -1387,7 +1509,18 @@ mod tests {
         incoming.push(tile(panda, 0xCAFE_0001, 9, true));
         incoming.push(tile(trap, 0xCAFE_0002, 10, true));
 
-        let cfg = LayoutConfig::default();
+        // Default 12 apps per page keeps 9 stock + Panda Mart + Trap App (11 total) right on Page 1.
+        let default_cfg = LayoutConfig::default();
+        assert_eq!(default_cfg.apps_per_page, 12);
+        let default_p0 = resolve_layout_for_page(&incoming, &default_cfg, 0);
+        assert_eq!(default_p0.page_count, 1);
+        assert_eq!(default_p0.replay_indices.len(), 11);
+
+        // With 9 apps per page, switching to Page 2 replays Panda Mart (idx 9) and Trap App (idx 10).
+        let cfg = LayoutConfig {
+            apps_per_page: 9,
+            ..LayoutConfig::default()
+        };
         let p0 = resolve_layout_for_page(&incoming, &cfg, 0);
         assert_eq!(p0.page_count, 2);
         assert_eq!(p0.page_counts, vec![9, 2]);
@@ -1662,5 +1795,121 @@ mod tests {
         ];
         assert_eq!(remap_event_slot(0, camera, &reordered_page1), Some(1));
         assert_eq!(remap_event_slot(1, settings, &reordered_page1), Some(0));
+    }
+
+    #[test]
+    fn event_select_on_panda_mart_clears_home_screen_so_internal_app_ui_is_never_remapped() {
+        let panda = joaat(b"PandaMartRoot");
+        let trap = joaat(b"TrapAppRoot");
+        let page2_slots = [
+            ActiveSlotMapping {
+                app_id: panda,
+                requested_slot: 9,
+                is_custom: true,
+            },
+            ActiveSlotMapping {
+                app_id: trap,
+                requested_slot: 10,
+                is_custom: true,
+            },
+        ];
+
+        let mut pending = PendingLaunch::empty();
+
+        // 1. Focus Panda Mart at visual slot 0 on Page 2 -> remapped 0 -> 9, stays on home screen.
+        let focus = resolve_push_event(
+            EV_TYPE_ITEM_FOCUSED,
+            0,
+            panda,
+            true,
+            true,
+            &page2_slots,
+            &mut pending,
+        );
+        assert!(focus.on_home_screen);
+        assert_eq!(focus.remap_int_param, Some(9));
+        assert!(focus.update_focus);
+
+        // 2. Press A (`EVENT_SELECT`) on Panda Mart -> remapped 0 -> 9, AND immediately leaves
+        //    home-screen mode (`on_home_screen = false`) even though VISE never fires `EVENT_LAUNCH`!
+        let select = resolve_push_event(
+            EV_TYPE_ITEM_SELECTED,
+            0,
+            panda,
+            true,
+            true,
+            &page2_slots,
+            &mut pending,
+        );
+        assert!(!select.on_home_screen);
+        assert_eq!(select.remap_int_param, Some(9));
+        assert!(pending.active);
+
+        // 3. Inside Panda Mart, user navigates product #0 and presses A -> `on_home_screen` is
+        //    false and product hash is not a home-screen app, so events pass through UNTOUCHED!
+        let prod_focus = resolve_push_event(
+            EV_TYPE_ITEM_FOCUSED,
+            0,
+            0xCAFE_1111,
+            select.on_home_screen,
+            false,
+            &page2_slots,
+            &mut pending,
+        );
+        assert!(!prod_focus.on_home_screen);
+        assert_eq!(prod_focus.remap_int_param, None);
+
+        let prod_buy = resolve_push_event(
+            EV_TYPE_ITEM_SELECTED,
+            0,
+            0xCAFE_1111,
+            prod_focus.on_home_screen,
+            false,
+            &page2_slots,
+            &mut pending,
+        );
+        assert!(!prod_buy.on_home_screen);
+        assert_eq!(prod_buy.remap_int_param, None);
+
+        // 4. Stock app handoff: if `EVENT_LAUNCH` fires right after `EVENT_SELECT`, `pending`
+        //    still remaps `EVENT_LAUNCH` (0 -> 9) and keeps `on_home_screen = false`.
+        let mut stock_pending = PendingLaunch::empty();
+        let stock_sel = resolve_push_event(
+            EV_TYPE_ITEM_SELECTED,
+            0,
+            panda,
+            true,
+            true,
+            &page2_slots,
+            &mut stock_pending,
+        );
+        assert!(!stock_sel.on_home_screen);
+        assert_eq!(stock_sel.remap_int_param, Some(9));
+
+        let stock_launch = resolve_push_event(
+            EV_TYPE_APP_LAUNCHED,
+            0,
+            panda,
+            stock_sel.on_home_screen,
+            true,
+            &page2_slots,
+            &mut stock_pending,
+        );
+        assert!(!stock_launch.on_home_screen);
+        assert_eq!(stock_launch.remap_int_param, Some(9));
+        assert!(!stock_pending.active);
+
+        // 5. Returning to home screen (focusing a known home app) re-arms `on_home_screen = true`.
+        let back_home = resolve_push_event(
+            EV_TYPE_ITEM_FOCUSED,
+            1,
+            trap,
+            false,
+            true,
+            &page2_slots,
+            &mut pending,
+        );
+        assert!(back_home.on_home_screen);
+        assert_eq!(back_home.remap_int_param, Some(10));
     }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.0-beta.5
+
+- **Fixed Custom VISE App (Panda Mart / Trap App) Invisible / Sporadic Launch**: Custom VISE apps open directly on `EVENT_SELECT` (`0xB841_988C`) without firing `EVENT_LAUNCH` (`0xE15D_E0A1`), which left `ON_HOME_SCREEN = true` while the app was open — causing `SwipePoller` to trigger `trigger_home_refresh()` over the opened app (hiding its overlay while its script stayed active and processed `A` presses) and causing `PushEvent` to remap the app's own internal UI events. `EVENT_SELECT` now immediately clears `ON_HOME_SCREEN` (with a one-shot `PendingLaunch` handoff so stock apps' `EVENT_LAUNCH` still remaps cleanly).
+- **3x4 Default Page Size (`12` Apps Per Page)**: Raised default `apps_per_page` from `9` to `12` (`3x4` grid) so stock apps + popular mod apps like Panda Mart & Trap App appear together right on Page 1 without unnecessary pagination (while keeping `9`, `6`, `16`, and `Off` selectable).
+
 ## v0.2.0-beta.4
 
 - **Critical Fix for Greyed-Out Saving & Blocked NPC/ATM Interactions (`UiScriptEvent` Truncation)**: In `v0.2.0-beta.3`, remapping `int_param` passed a 24-byte stack copy of `UiScriptEvent` to `UIScriptEventMgr::PushEvent`, truncating any trailing fields past `+0x18` and wedging GTA VI's cellphone script state (which greys out saving and blocks NPC talk / ATMs). `hook_event_push` now mutates only `int_param` (`+0x04`) in-place on the real `event_ptr`, calls `orig_fn` with all trailing bytes preserved verbatim, and restores `int_param` immediately on return.

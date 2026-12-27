@@ -102,10 +102,10 @@ mod imp {
     };
 
     use crate::layout::{
-        classify_path, is_home_tile_event, remap_event_slot, resolve_layout_for_page,
-        ActiveSlotMapping, IncomingTile, CHANNEL_CELLPHONE_CI, CHANNEL_CELLPHONE_CS,
-        EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_FOCUSED, EV_TYPE_ITEM_SELECTED, EV_TYPE_PHONE_EXITED,
-        HASH_HOMESCREEN_DYNAMIC_APP_LIST, HASH_UI_HOMESCREEN_APP,
+        classify_path, resolve_layout_for_page, resolve_push_event, ActiveSlotMapping,
+        IncomingTile, PendingLaunch, CHANNEL_CELLPHONE_CI, CHANNEL_CELLPHONE_CS,
+        EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_SELECTED, HASH_HOMESCREEN_DYNAMIC_APP_LIST,
+        HASH_UI_HOMESCREEN_APP,
     };
 
     // =========================================================================
@@ -232,6 +232,12 @@ mod imp {
     static LOGGED_NOTIFY_ERR: AtomicBool = AtomicBool::new(false);
     static LAST_LOGGED_PAGES: AtomicU32 = AtomicU32::new(0);
     static REMAP_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    // Lock-free pending launch handoff (`EVENT_SELECT` -> immediate `EVENT_LAUNCH` for stock apps).
+    static PENDING_LAUNCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static PENDING_LAUNCH_VISUAL: AtomicI32 = AtomicI32::new(-1);
+    static PENDING_LAUNCH_REAL: AtomicI32 = AtomicI32::new(-1);
+    static PENDING_LAUNCH_HASH: AtomicU32 = AtomicU32::new(0);
 
     // Lock-free active-page visual-slot -> original `_homeScreenDynamicAppList` slot table,
     // written on `OnFullRefresh` and read in `PushEvent` without touching `STATE`.
@@ -656,6 +662,7 @@ mod imp {
             ACTIVE_SLOT_COUNT.store(slot_count, Ordering::Release);
 
             ON_HOME_SCREEN.store(true, Ordering::Release);
+            PENDING_LAUNCH_ACTIVE.store(false, Ordering::Release);
             FOCUSED_SLOT.store(0, Ordering::Release);
             HOME_REFRESH_EPOCH.fetch_add(1, Ordering::AcqRel);
 
@@ -769,61 +776,60 @@ mod imp {
             && is_valid_ptr(event_ptr)
         {
             if let Some(ev) = read_mem::<UiScriptEvent>(event_ptr) {
-                let mut on_home = ON_HOME_SCREEN.load(Ordering::Acquire);
+                let on_home = ON_HOME_SCREEN.load(Ordering::Acquire);
+                let mut slots = [ActiveSlotMapping::default(); MAX_TRACKED_SLOTS];
+                let n = snapshot_active_slots(&mut slots);
+                let mut pending = PendingLaunch {
+                    active: PENDING_LAUNCH_ACTIVE.load(Ordering::Acquire),
+                    visual_slot: PENDING_LAUNCH_VISUAL.load(Ordering::Relaxed),
+                    real_slot: PENDING_LAUNCH_REAL.load(Ordering::Relaxed),
+                    hash_param: PENDING_LAUNCH_HASH.load(Ordering::Relaxed),
+                };
 
-                // Re-arm `ON_HOME_SCREEN` when returning from a sub-app ONLY if the focused
-                // hash is a known home-screen app (never on sub-menu rows inside Settings/Panda Mart).
-                if ev.event_hash == EV_TYPE_ITEM_FOCUSED {
-                    if on_home {
-                        record_home_known_hash(ev.hash_param);
-                    } else if is_home_known_hash(ev.hash_param) {
-                        ON_HOME_SCREEN.store(true, Ordering::Release);
-                        on_home = true;
+                let outcome = resolve_push_event(
+                    ev.event_hash,
+                    ev.int_param,
+                    ev.hash_param,
+                    on_home,
+                    is_home_known_hash(ev.hash_param),
+                    &slots[..n],
+                    &mut pending,
+                );
+
+                if outcome.record_home_hash {
+                    record_home_known_hash(ev.hash_param);
+                }
+                if outcome.update_focus {
+                    if ev.hash_param != 0 {
+                        FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
                     }
-                    if on_home {
-                        if ev.hash_param != 0 {
-                            FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
-                        }
-                        if ev.int_param >= 0 {
-                            FOCUSED_SLOT.store(ev.int_param, Ordering::Release);
-                        }
+                    if ev.int_param >= 0 {
+                        FOCUSED_SLOT.store(ev.int_param, Ordering::Release);
                     }
                 }
 
-                // Remap visual slot (`int_param` at +0x04) -> true `_homeScreenDynamicAppList` slot
-                // IN-PLACE and restore immediately after `orig_fn` returns.
-                // CRITICAL: NEVER pass a partial stack copy of `UiScriptEvent` to `orig_fn` —
-                // RAGE9's real `UiScriptEvent` struct has trailing fields past our 24-byte header
-                // prefix, so a partial stack copy would feed garbage trailing bytes into
-                // `UIScriptEventMgr::PushEvent` and wedge the cellphone script state!
-                let mut remapped_slot: Option<i32> = None;
-                if on_home && is_home_tile_event(ev.event_hash) {
-                    let mut slots = [ActiveSlotMapping::default(); MAX_TRACKED_SLOTS];
-                    let n = snapshot_active_slots(&mut slots);
-                    if let Some(real_slot) =
-                        remap_event_slot(ev.int_param, ev.hash_param, &slots[..n])
+                PENDING_LAUNCH_VISUAL.store(pending.visual_slot, Ordering::Relaxed);
+                PENDING_LAUNCH_REAL.store(pending.real_slot, Ordering::Relaxed);
+                PENDING_LAUNCH_HASH.store(pending.hash_param, Ordering::Relaxed);
+                PENDING_LAUNCH_ACTIVE.store(pending.active, Ordering::Release);
+
+                // Mutate ONLY `+0x04` (`int_param`) in-place on the real `event_ptr`
+                // (preserving all trailing fields verbatim), then restore immediately.
+                if let Some(real_slot) = outcome.remap_int_param {
+                    if ev.event_hash == EV_TYPE_ITEM_SELECTED
+                        || ev.event_hash == EV_TYPE_APP_LAUNCHED
                     {
-                        remapped_slot = Some(real_slot);
-                        if ev.event_hash == EV_TYPE_ITEM_SELECTED
-                            || ev.event_hash == EV_TYPE_APP_LAUNCHED
-                        {
-                            let logged = REMAP_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
-                            if logged < 12 {
-                                viper::log!(
-                                    "phone-app-organizer: remapped event {:#010x} slot {} -> {} (hash={:#010x})",
-                                    ev.event_hash,
-                                    ev.int_param,
-                                    real_slot,
-                                    ev.hash_param
-                                );
-                            }
+                        let logged = REMAP_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if logged < 12 {
+                            viper::log!(
+                                "phone-app-organizer: remapped event {:#010x} slot {} -> {} (hash={:#010x})",
+                                ev.event_hash,
+                                ev.int_param,
+                                real_slot,
+                                ev.hash_param
+                            );
                         }
                     }
-                }
-
-                // Mutate only `+0x04` (`int_param`) in-place, call `orig_fn` with the real
-                // `event_ptr` (preserving all trailing fields verbatim), then restore.
-                if let Some(real_slot) = remapped_slot {
                     let slot_ptr = (event_ptr + core::mem::offset_of!(UiScriptEvent, int_param))
                         as *mut i32;
                     core::ptr::write_unaligned(slot_ptr, real_slot);
@@ -833,9 +839,7 @@ mod imp {
                     orig_fn(mgr, channel_hash, event_ptr);
                 }
 
-                if ev.event_hash == EV_TYPE_APP_LAUNCHED || ev.event_hash == EV_TYPE_PHONE_EXITED {
-                    ON_HOME_SCREEN.store(false, Ordering::Release);
-                }
+                ON_HOME_SCREEN.store(outcome.on_home_screen, Ordering::Release);
                 return;
             }
         }

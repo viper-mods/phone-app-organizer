@@ -75,8 +75,8 @@ mod runtime {
 
     fn apps_per_page_options() -> Vec<String> {
         vec![
-            String::from("9 (3x3)"),
             String::from("12 (3x4)"),
+            String::from("9 (3x3)"),
             String::from("6 (3x2)"),
             String::from("16 (4x4)"),
             String::from("Off (Single Page)"),

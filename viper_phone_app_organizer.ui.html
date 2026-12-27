@@ -133,7 +133,7 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Phone App Organizer <span style="font-size:12px;font-weight:500;color:var(--muted);">v0.2.0-beta.4</span></h1>
+  <h1>Phone App Organizer <span style="font-size:12px;font-weight:500;color:var(--muted);">v0.2.0-beta.5</span></h1>
   <p class="sub">Organize GTA VI phone home screen apps across multiple swipeable pages, hide unused apps, and auto-relocate colliding mod apps (Panda Mart, Vice Hustle, Custom Radio, VISF, and more).</p>
 
   <div class="card">
@@ -144,8 +144,8 @@
         <div class="label-desc">Maximum auto-placed apps on one phone page before overflowing to Page 2, Page 3, etc.</div>
       </div>
       <select id="apps_per_page">
-        <option value="9">9 (3x3 Default)</option>
-        <option value="12">12 (3x4)</option>
+        <option value="12">12 (3x4 Default)</option>
+        <option value="9">9 (3x3)</option>
         <option value="6">6 (3x2)</option>
         <option value="16">16 (4x4)</option>
         <option value="0">Off (Single Page)</option>
@@ -255,7 +255,7 @@
   function parseAppsPerPage(v) {
     const n = typeof v === 'number' ? v : parseInt(String(v ?? ''), 10);
     if (Number.isFinite(n) && [0, 6, 9, 12, 16].includes(n)) return String(n);
-    return '9';
+    return '12';
   }
 
   function applyConfig(cfg) {
@@ -296,7 +296,7 @@
 
   saveBtn.addEventListener('click', save);
   resetBtn.addEventListener('click', function () {
-    appsPerPageEl.value = '9';
+    appsPerPageEl.value = '12';
     swipeEl.checked = true;
     wrapEl.checked = true;
     autoEl.checked = true;
