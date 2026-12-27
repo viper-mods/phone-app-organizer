@@ -212,7 +212,9 @@ pub fn remap_event_slot(
     hash_param: u32,
     active_slots: &[ActiveSlotMapping],
 ) -> Option<i32> {
-    if active_slots.is_empty() {
+    // Only remap when `visual_slot` is a genuine 0-based index into the currently displayed page.
+    // Never overwrite sentinel values (`-1`) or out-of-range parameters.
+    if active_slots.is_empty() || visual_slot < 0 || (visual_slot as usize) >= active_slots.len() {
         return None;
     }
 
@@ -238,14 +240,9 @@ pub fn remap_event_slot(
     }
 
     // 2. Fall back to visual container index (`0..active_slots.len()`).
-    if visual_slot >= 0 {
-        if let Some(entry) = active_slots.get(visual_slot as usize) {
-            let real = entry.requested_slot as i32;
-            return (real != visual_slot).then_some(real);
-        }
-    }
-
-    None
+    let entry = active_slots[visual_slot as usize];
+    let real = entry.requested_slot as i32;
+    (real != visual_slot).then_some(real)
 }
 
 /// Minimum interval (ms) between consecutive page switches.
@@ -1622,9 +1619,11 @@ mod tests {
         assert_eq!(remap_event_slot(0, 0xDEAD_BEEF, &page2_slots), Some(9));
         // Clicking Trap App at visual slot 1 must remap 1 -> 10.
         assert_eq!(remap_event_slot(1, trap, &page2_slots), Some(10));
-        // Out-of-bounds visual slot with unknown hash is untouched.
+        // Out-of-bounds visual slot or sentinel `-1` is NEVER overwritten (even if hash matches!).
         assert_eq!(remap_event_slot(5, 0x1234, &page2_slots), None);
+        assert_eq!(remap_event_slot(5, panda, &page2_slots), None);
         assert_eq!(remap_event_slot(-1, 0, &page2_slots), None);
+        assert_eq!(remap_event_slot(-1, panda, &page2_slots), None);
     }
 
     #[test]

@@ -790,18 +790,20 @@ mod imp {
                     }
                 }
 
-                // Remap visual slot (`int_param`) -> true `_homeScreenDynamicAppList` slot
-                // so clicking e.g. Page 2 slot 0 (Panda Mart, original slot 9) does NOT
-                // trigger GTA VI's native script for slot 0 (Phone Settings!).
-                let mut remapped_opt: Option<UiScriptEvent> = None;
+                // Remap visual slot (`int_param` at +0x04) -> true `_homeScreenDynamicAppList` slot
+                // IN-PLACE and restore immediately after `orig_fn` returns.
+                // CRITICAL: NEVER pass a partial stack copy of `UiScriptEvent` to `orig_fn` —
+                // RAGE9's real `UiScriptEvent` struct has trailing fields past our 24-byte header
+                // prefix, so a partial stack copy would feed garbage trailing bytes into
+                // `UIScriptEventMgr::PushEvent` and wedge the cellphone script state!
+                let mut remapped_slot: Option<i32> = None;
                 if on_home && is_home_tile_event(ev.event_hash) {
                     let mut slots = [ActiveSlotMapping::default(); MAX_TRACKED_SLOTS];
                     let n = snapshot_active_slots(&mut slots);
-                    if let Some(real_slot) = remap_event_slot(ev.int_param, ev.hash_param, &slots[..n])
+                    if let Some(real_slot) =
+                        remap_event_slot(ev.int_param, ev.hash_param, &slots[..n])
                     {
-                        let mut copy = ev;
-                        copy.int_param = real_slot;
-                        remapped_opt = Some(copy);
+                        remapped_slot = Some(real_slot);
                         if ev.event_hash == EV_TYPE_ITEM_SELECTED
                             || ev.event_hash == EV_TYPE_APP_LAUNCHED
                         {
@@ -819,13 +821,14 @@ mod imp {
                     }
                 }
 
-                // Dispatch (remapped copy if needed) BEFORE clearing `ON_HOME_SCREEN` on launch/exit.
-                if let Some(ref remapped) = remapped_opt {
-                    orig_fn(
-                        mgr,
-                        channel_hash,
-                        (remapped as *const UiScriptEvent) as usize,
-                    );
+                // Mutate only `+0x04` (`int_param`) in-place, call `orig_fn` with the real
+                // `event_ptr` (preserving all trailing fields verbatim), then restore.
+                if let Some(real_slot) = remapped_slot {
+                    let slot_ptr = (event_ptr + core::mem::offset_of!(UiScriptEvent, int_param))
+                        as *mut i32;
+                    core::ptr::write_unaligned(slot_ptr, real_slot);
+                    orig_fn(mgr, channel_hash, event_ptr);
+                    core::ptr::write_unaligned(slot_ptr, ev.int_param);
                 } else {
                     orig_fn(mgr, channel_hash, event_ptr);
                 }

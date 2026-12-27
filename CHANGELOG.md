@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.0-beta.4
+
+- **Critical Fix for Greyed-Out Saving & Blocked NPC/ATM Interactions (`UiScriptEvent` Truncation)**: In `v0.2.0-beta.3`, remapping `int_param` passed a 24-byte stack copy of `UiScriptEvent` to `UIScriptEventMgr::PushEvent`, truncating any trailing fields past `+0x18` and wedging GTA VI's cellphone script state (which greys out saving and blocks NPC talk / ATMs). `hook_event_push` now mutates only `int_param` (`+0x04`) in-place on the real `event_ptr`, calls `orig_fn` with all trailing bytes preserved verbatim, and restores `int_param` immediately on return.
+- **Stricter Slot Bounds Guard**: `remap_event_slot` now refuses to overwrite sentinel (`-1`) or out-of-range `int_param` values even when `hash_param` matches an active-page app.
+
 ## v0.2.0-beta.3
 
 - **Fixed Page 2 / Reordered App Launch Conflict (Panda Mart Closing & Opening Phone Settings)**: When an app from Page 2 (e.g. Panda Mart at original VM slot `9`) or a reordered Page 1 app was replayed at visual slot `0`, RAGE9 emitted `EVENT_FOCUS` / `EVENT_SELECT` / `EVENT_LAUNCH` with `int_param = 0`. GTA VI's native `app_home_screen` script looked up `_homeScreenDynamicAppList[0]` (Phone Settings) at the same time VISE launched Panda Mart by `hash_param`, immediately closing Panda Mart and opening Settings on the next press. `PushEvent` now lock-free remaps `int_param` from the active page's visual slot back to the tile's true original `_homeScreenDynamicAppList` slot.
