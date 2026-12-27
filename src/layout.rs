@@ -173,6 +173,81 @@ pub fn format_page_indicator(active_page: usize, page_count: usize, include_hint
     }
 }
 
+/// Mapping from a visual 0-based slot on the currently displayed phone page back to the
+/// tile's original index in `UiHomeScreenApp._homeScreenDynamicAppList`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveSlotMapping {
+    pub app_id: u32,
+    pub requested_slot: u32,
+    pub is_custom: bool,
+}
+
+/// Returns `true` if `event_hash` is a home-screen tile event whose `int_param` carries
+/// the 0-based tile slot index (`EVENT_FOCUS`, `EVENT_FOCUS_LOST`, `EVENT_SELECT`, `EVENT_LAUNCH`).
+#[inline]
+pub const fn is_home_tile_event(event_hash: u32) -> bool {
+    matches!(
+        event_hash,
+        EV_TYPE_ITEM_FOCUSED
+            | EV_TYPE_ITEM_FOCUS_LOST
+            | EV_TYPE_ITEM_SELECTED
+            | EV_TYPE_APP_LAUNCHED
+    )
+}
+
+/// Remaps a visual 0-based tile index (`int_param`) on the active phone page back to the
+/// tile's true original index (`requested_slot`) in `_homeScreenDynamicAppList`.
+///
+/// Why this is critical: when Page 2 (or a reordered Page 1) replays e.g. Panda Mart
+/// (original VM slot 9) at visual slot 0, RAGE9's UI emits `EVENT_FOCUS`/`EVENT_SELECT`/
+/// `EVENT_LAUNCH` with `int_param = 0`. Without remapping `0 -> 9`, GTA VI's native
+/// `app_home_screen` script looks up `_homeScreenDynamicAppList[0]` (Phone Settings!)
+/// while VISE launches Panda Mart by `hash_param`, causing Settings to immediately
+/// conflict with and close Panda Mart.
+///
+/// Returns `Some(real_slot)` if `int_param` should be rewritten, or `None` if it already
+/// matches or does not refer to an active-page slot.
+pub fn remap_event_slot(
+    visual_slot: i32,
+    hash_param: u32,
+    active_slots: &[ActiveSlotMapping],
+) -> Option<i32> {
+    if active_slots.is_empty() {
+        return None;
+    }
+
+    // 1. Prefer exact `app_id == hash_param` match when `hash_param` is present and unique.
+    if hash_param != 0 {
+        let mut matched: Option<u32> = None;
+        let mut unique = true;
+        for entry in active_slots {
+            if entry.app_id == hash_param {
+                if matched.is_some() {
+                    unique = false;
+                    break;
+                }
+                matched = Some(entry.requested_slot);
+            }
+        }
+        if unique {
+            if let Some(real_slot) = matched {
+                let real = real_slot as i32;
+                return (real != visual_slot).then_some(real);
+            }
+        }
+    }
+
+    // 2. Fall back to visual container index (`0..active_slots.len()`).
+    if visual_slot >= 0 {
+        if let Some(entry) = active_slots.get(visual_slot as usize) {
+            let real = entry.requested_slot as i32;
+            return (real != visual_slot).then_some(real);
+        }
+    }
+
+    None
+}
+
 /// Minimum interval (ms) between consecutive page switches.
 pub const PAGE_SWITCH_DEBOUNCE_MS: u64 = 220;
 
@@ -1513,5 +1588,80 @@ mod tests {
             ),
             SwipeDecision::CancelHome
         );
+    }
+
+    #[test]
+    fn remap_event_slot_fixes_page2_panda_mart_and_trap_app_vs_settings_collision() {
+        let panda = joaat(b"PandaMartRoot");
+        let trap = joaat(b"TrapAppRoot");
+
+        // Page 2 displays Panda Mart (original VM slot 9) at visual slot 0,
+        // and Trap App (original VM slot 10) at visual slot 1.
+        let page2_slots = [
+            ActiveSlotMapping {
+                app_id: panda,
+                requested_slot: 9,
+                is_custom: true,
+            },
+            ActiveSlotMapping {
+                app_id: trap,
+                requested_slot: 10,
+                is_custom: true,
+            },
+        ];
+
+        assert!(is_home_tile_event(EV_TYPE_ITEM_FOCUSED));
+        assert!(is_home_tile_event(EV_TYPE_ITEM_FOCUS_LOST));
+        assert!(is_home_tile_event(EV_TYPE_ITEM_SELECTED));
+        assert!(is_home_tile_event(EV_TYPE_APP_LAUNCHED));
+        assert!(!is_home_tile_event(EV_TYPE_PHONE_EXITED));
+
+        // Clicking Panda Mart at visual slot 0 must remap 0 -> 9 (NOT 0 = Phone Settings!).
+        assert_eq!(remap_event_slot(0, panda, &page2_slots), Some(9));
+        // Even if PushEvent's hash_param differs from classify_path's app_id, visual slot 0 -> 9.
+        assert_eq!(remap_event_slot(0, 0xDEAD_BEEF, &page2_slots), Some(9));
+        // Clicking Trap App at visual slot 1 must remap 1 -> 10.
+        assert_eq!(remap_event_slot(1, trap, &page2_slots), Some(10));
+        // Out-of-bounds visual slot with unknown hash is untouched.
+        assert_eq!(remap_event_slot(5, 0x1234, &page2_slots), None);
+        assert_eq!(remap_event_slot(-1, 0, &page2_slots), None);
+    }
+
+    #[test]
+    fn remap_event_slot_handles_reordered_page1_and_stock_noop() {
+        let settings = joaat(b"settings");
+        let camera = joaat(b"camera");
+
+        // Stock order on Page 1 -> no-op (returns None).
+        let stock_page1 = [
+            ActiveSlotMapping {
+                app_id: settings,
+                requested_slot: 0,
+                is_custom: false,
+            },
+            ActiveSlotMapping {
+                app_id: camera,
+                requested_slot: 1,
+                is_custom: false,
+            },
+        ];
+        assert_eq!(remap_event_slot(0, settings, &stock_page1), None);
+        assert_eq!(remap_event_slot(1, camera, &stock_page1), None);
+
+        // User moved Camera (original slot 1) to visual slot 0 and Settings (original slot 0) to visual slot 1.
+        let reordered_page1 = [
+            ActiveSlotMapping {
+                app_id: camera,
+                requested_slot: 1,
+                is_custom: false,
+            },
+            ActiveSlotMapping {
+                app_id: settings,
+                requested_slot: 0,
+                is_custom: false,
+            },
+        ];
+        assert_eq!(remap_event_slot(0, camera, &reordered_page1), Some(1));
+        assert_eq!(remap_event_slot(1, settings, &reordered_page1), Some(0));
     }
 }

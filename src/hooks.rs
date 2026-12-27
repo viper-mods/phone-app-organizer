@@ -102,8 +102,9 @@ mod imp {
     };
 
     use crate::layout::{
-        classify_path, resolve_layout_for_page, IncomingTile, CHANNEL_CELLPHONE_CI,
-        CHANNEL_CELLPHONE_CS, EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_FOCUSED, EV_TYPE_PHONE_EXITED,
+        classify_path, is_home_tile_event, remap_event_slot, resolve_layout_for_page,
+        ActiveSlotMapping, IncomingTile, CHANNEL_CELLPHONE_CI, CHANNEL_CELLPHONE_CS,
+        EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_FOCUSED, EV_TYPE_ITEM_SELECTED, EV_TYPE_PHONE_EXITED,
         HASH_HOMESCREEN_DYNAMIC_APP_LIST, HASH_UI_HOMESCREEN_APP,
     };
 
@@ -230,6 +231,66 @@ mod imp {
     static CAN_NOTIFY: AtomicBool = AtomicBool::new(false);
     static LOGGED_NOTIFY_ERR: AtomicBool = AtomicBool::new(false);
     static LAST_LOGGED_PAGES: AtomicU32 = AtomicU32::new(0);
+    static REMAP_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    // Lock-free active-page visual-slot -> original `_homeScreenDynamicAppList` slot table,
+    // written on `OnFullRefresh` and read in `PushEvent` without touching `STATE`.
+    const MAX_TRACKED_SLOTS: usize = 64;
+    static ACTIVE_SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE_SLOT_APP_IDS: [AtomicU32; MAX_TRACKED_SLOTS] =
+        [const { AtomicU32::new(0) }; MAX_TRACKED_SLOTS];
+    static ACTIVE_SLOT_REQ_SLOTS: [AtomicU32; MAX_TRACKED_SLOTS] =
+        [const { AtomicU32::new(0) }; MAX_TRACKED_SLOTS];
+    static ACTIVE_SLOT_CUSTOM: [AtomicBool; MAX_TRACKED_SLOTS] =
+        [const { AtomicBool::new(false) }; MAX_TRACKED_SLOTS];
+
+    // Lock-free set of `hash_param` / `app_id` values known to belong to the phone home screen
+    // (prevents sub-app focus events inside Settings/Contacts/Panda Mart from re-arming
+    // `ON_HOME_SCREEN` and triggering spurious remaps or page switches).
+    static HOME_KNOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static HOME_KNOWN_HASHES: [AtomicU32; MAX_TRACKED_SLOTS] =
+        [const { AtomicU32::new(0) }; MAX_TRACKED_SLOTS];
+
+    fn record_home_known_hash(h: u32) {
+        if h == 0 {
+            return;
+        }
+        let count = HOME_KNOWN_COUNT.load(Ordering::Acquire).min(MAX_TRACKED_SLOTS);
+        for slot in &HOME_KNOWN_HASHES[..count] {
+            if slot.load(Ordering::Relaxed) == h {
+                return;
+            }
+        }
+        if count < MAX_TRACKED_SLOTS {
+            HOME_KNOWN_HASHES[count].store(h, Ordering::Release);
+            HOME_KNOWN_COUNT.store(count + 1, Ordering::Release);
+        }
+    }
+
+    fn is_home_known_hash(h: u32) -> bool {
+        if h == 0 {
+            return false;
+        }
+        let count = HOME_KNOWN_COUNT.load(Ordering::Acquire).min(MAX_TRACKED_SLOTS);
+        for slot in &HOME_KNOWN_HASHES[..count] {
+            if slot.load(Ordering::Relaxed) == h {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn snapshot_active_slots(out: &mut [ActiveSlotMapping; MAX_TRACKED_SLOTS]) -> usize {
+        let count = ACTIVE_SLOT_COUNT.load(Ordering::Acquire).min(MAX_TRACKED_SLOTS);
+        for (i, dst) in out[..count].iter_mut().enumerate() {
+            *dst = ActiveSlotMapping {
+                app_id: ACTIVE_SLOT_APP_IDS[i].load(Ordering::Relaxed),
+                requested_slot: ACTIVE_SLOT_REQ_SLOTS[i].load(Ordering::Relaxed),
+                is_custom: ACTIVE_SLOT_CUSTOM[i].load(Ordering::Relaxed),
+            };
+        }
+        count
+    }
 
     static ORIG_FULL_REFRESH: AtomicUsize = AtomicUsize::new(0);
     static ORIG_CREATE_ITEM: AtomicUsize = AtomicUsize::new(0);
@@ -576,6 +637,24 @@ mod imp {
                 res
             };
 
+            // Publish lock-free visual-slot -> original VM slot mapping for `PushEvent` remapping.
+            for app in &resolution.discovered {
+                record_home_known_hash(app.app_id);
+            }
+            let slot_count = resolution.replay_indices.len().min(MAX_TRACKED_SLOTS);
+            for (replay_slot, &buf_idx) in resolution.replay_indices[..slot_count].iter().enumerate()
+            {
+                if let Some(tile) = buffered.get(buf_idx) {
+                    ACTIVE_SLOT_APP_IDS[replay_slot]
+                        .store(tile.incoming.app_id, Ordering::Relaxed);
+                    ACTIVE_SLOT_REQ_SLOTS[replay_slot]
+                        .store(tile.incoming.requested_slot, Ordering::Relaxed);
+                    ACTIVE_SLOT_CUSTOM[replay_slot]
+                        .store(tile.incoming.is_custom, Ordering::Relaxed);
+                }
+            }
+            ACTIVE_SLOT_COUNT.store(slot_count, Ordering::Release);
+
             ON_HOME_SCREEN.store(true, Ordering::Release);
             FOCUSED_SLOT.store(0, Ordering::Release);
             HOME_REFRESH_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -682,29 +761,82 @@ mod imp {
 
     /// `UIScriptEventMgr::PushEvent(mgr, channel_hash, event_ptr)`.
     unsafe extern "win64" fn hook_event_push(mgr: usize, channel_hash: u32, event_ptr: usize) {
+        let orig = ORIG_EVENT_PUSH.load(Ordering::Acquire);
+        let orig_fn: unsafe extern "win64" fn(usize, u32, usize) = core::mem::transmute(orig);
+
         if ACTIVE.load(Ordering::Acquire)
             && (channel_hash == CHANNEL_CELLPHONE_CI || channel_hash == CHANNEL_CELLPHONE_CS)
             && is_valid_ptr(event_ptr)
         {
             if let Some(ev) = read_mem::<UiScriptEvent>(event_ptr) {
+                let mut on_home = ON_HOME_SCREEN.load(Ordering::Acquire);
+
+                // Re-arm `ON_HOME_SCREEN` when returning from a sub-app ONLY if the focused
+                // hash is a known home-screen app (never on sub-menu rows inside Settings/Panda Mart).
                 if ev.event_hash == EV_TYPE_ITEM_FOCUSED {
-                    if ev.hash_param != 0 {
-                        FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
+                    if on_home {
+                        record_home_known_hash(ev.hash_param);
+                    } else if is_home_known_hash(ev.hash_param) {
+                        ON_HOME_SCREEN.store(true, Ordering::Release);
+                        on_home = true;
                     }
-                    if ev.int_param >= 0 {
-                        FOCUSED_SLOT.store(ev.int_param, Ordering::Release);
+                    if on_home {
+                        if ev.hash_param != 0 {
+                            FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
+                        }
+                        if ev.int_param >= 0 {
+                            FOCUSED_SLOT.store(ev.int_param, Ordering::Release);
+                        }
                     }
-                    ON_HOME_SCREEN.store(true, Ordering::Release);
-                } else if ev.event_hash == EV_TYPE_APP_LAUNCHED
-                    || ev.event_hash == EV_TYPE_PHONE_EXITED
-                {
+                }
+
+                // Remap visual slot (`int_param`) -> true `_homeScreenDynamicAppList` slot
+                // so clicking e.g. Page 2 slot 0 (Panda Mart, original slot 9) does NOT
+                // trigger GTA VI's native script for slot 0 (Phone Settings!).
+                let mut remapped_opt: Option<UiScriptEvent> = None;
+                if on_home && is_home_tile_event(ev.event_hash) {
+                    let mut slots = [ActiveSlotMapping::default(); MAX_TRACKED_SLOTS];
+                    let n = snapshot_active_slots(&mut slots);
+                    if let Some(real_slot) = remap_event_slot(ev.int_param, ev.hash_param, &slots[..n])
+                    {
+                        let mut copy = ev;
+                        copy.int_param = real_slot;
+                        remapped_opt = Some(copy);
+                        if ev.event_hash == EV_TYPE_ITEM_SELECTED
+                            || ev.event_hash == EV_TYPE_APP_LAUNCHED
+                        {
+                            let logged = REMAP_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
+                            if logged < 12 {
+                                viper::log!(
+                                    "phone-app-organizer: remapped event {:#010x} slot {} -> {} (hash={:#010x})",
+                                    ev.event_hash,
+                                    ev.int_param,
+                                    real_slot,
+                                    ev.hash_param
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Dispatch (remapped copy if needed) BEFORE clearing `ON_HOME_SCREEN` on launch/exit.
+                if let Some(ref remapped) = remapped_opt {
+                    orig_fn(
+                        mgr,
+                        channel_hash,
+                        (remapped as *const UiScriptEvent) as usize,
+                    );
+                } else {
+                    orig_fn(mgr, channel_hash, event_ptr);
+                }
+
+                if ev.event_hash == EV_TYPE_APP_LAUNCHED || ev.event_hash == EV_TYPE_PHONE_EXITED {
                     ON_HOME_SCREEN.store(false, Ordering::Release);
                 }
+                return;
             }
         }
 
-        let orig = ORIG_EVENT_PUSH.load(Ordering::Acquire);
-        let orig_fn: unsafe extern "win64" fn(usize, u32, usize) = core::mem::transmute(orig);
         orig_fn(mgr, channel_hash, event_ptr);
     }
 

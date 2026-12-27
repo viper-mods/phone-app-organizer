@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.0-beta.3
+
+- **Fixed Page 2 / Reordered App Launch Conflict (Panda Mart Closing & Opening Phone Settings)**: When an app from Page 2 (e.g. Panda Mart at original VM slot `9`) or a reordered Page 1 app was replayed at visual slot `0`, RAGE9 emitted `EVENT_FOCUS` / `EVENT_SELECT` / `EVENT_LAUNCH` with `int_param = 0`. GTA VI's native `app_home_screen` script looked up `_homeScreenDynamicAppList[0]` (Phone Settings) at the same time VISE launched Panda Mart by `hash_param`, immediately closing Panda Mart and opening Settings on the next press. `PushEvent` now lock-free remaps `int_param` from the active page's visual slot back to the tile's true original `_homeScreenDynamicAppList` slot.
+- **Scoped Home-Screen Tracking**: Sub-app `EVENT_FOCUS` events inside opened apps (Settings, Contacts, Panda Mart) no longer re-arm `ON_HOME_SCREEN`, preventing accidental remaps or page switches while inside an app.
+
 ## v0.2.0-beta.2
 
 - **Fixed In-Game Page Switching (`LB/RB`, `L1/R1`, `Q/E`, `[/]`, `PageUp/PageDown`, & Edge-Swipe)**: GTA VI disables `INPUT_FRONTEND_LB` / `INPUT_FRONTEND_RB` while the phone is open, causing v0.2.0-beta.1 page-switch buttons to do nothing (making Page 2 apps like Panda Mart and Trap App unreachable). The poller now reads physical controllers directly via `viper::pad::read_game_pad` (Xbox `LB/RB` and PlayStation DualSense `L1/R1`), physical keyboard keys via `viper::host::async_key_state` (`Q/E`, `[/]`, `PageUp/PageDown`, and Arrow keys with tap-latch detection so fast taps are never missed), and tracks `EVENT_FOCUS` slot index + `EVENT_LAUNCH` / `EVENT_EXIT` lifecycle events accurately.
