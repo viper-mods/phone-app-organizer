@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.0-beta.2
+
+- **Fixed In-Game Page Switching (`LB/RB`, `L1/R1`, `Q/E`, `[/]`, `PageUp/PageDown`, & Edge-Swipe)**: GTA VI disables `INPUT_FRONTEND_LB` / `INPUT_FRONTEND_RB` while the phone is open, causing v0.2.0-beta.1 page-switch buttons to do nothing (making Page 2 apps like Panda Mart and Trap App unreachable). The poller now reads physical controllers directly via `viper::pad::read_game_pad` (Xbox `LB/RB` and PlayStation DualSense `L1/R1`), physical keyboard keys via `viper::host::async_key_state` (`Q/E`, `[/]`, `PageUp/PageDown`, and Arrow keys with tap-latch detection so fast taps are never missed), and tracks `EVENT_FOCUS` slot index + `EVENT_LAUNCH` / `EVENT_EXIT` lifecycle events accurately.
+- **Improved Third-Party Phone App Compatibility (Panda Mart, Trap App / Vice Hustle, VISE)**: Prevents false deduplication of generic home-list or custom `DataContext` tiles, recognizes Trap App names in the Mod Menu, and logs tile capture / page switch / `can_notify` diagnostics cleanly.
+
 ## v0.2.0-beta.1
 
 - **Multi-Page Phone Home Screen**: Automatically paginates overflowing phone apps across multiple pages (configurable `Apps Per Page`: `9 (3x3)`, `12 (3x4)`, `6 (3x2)`, `16 (4x4)`, or `Off (Single Page)`) AND lets you intentionally spread apps across pages with per-app page assignments (`app_pages`).

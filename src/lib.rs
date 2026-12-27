@@ -22,13 +22,15 @@ mod runtime {
 
     use viper::controls::{self, Control};
     use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+    use viper::pad::{self, PadButton};
     use viper::{Flow, Game, Mod, Result};
 
     use crate::hooks::{self, STATE};
     use crate::layout::{
         decode_hex_list, decode_page_assignments, encode_hex_list, encode_page_assignments,
         format_app_name, format_page_indicator, step_page, DiscoveredApp, LayoutConfig,
-        APPS_PER_PAGE_PRESETS, DEFAULT_APPS_PER_PAGE,
+        SwipeContext, SwipeDecision, SwipeDetector, SwipeInputs, APPS_PER_PAGE_PRESETS,
+        DEFAULT_APPS_PER_PAGE,
     };
 
     const PAGE_MAIN: u32 = 0;
@@ -47,10 +49,21 @@ mod runtime {
     const CTRL_FRONTEND_RB: Control = Control::named("INPUT_FRONTEND_RB");
     const CTRL_PHONE_LEFT: Control = Control::named("INPUT_CELLPHONE_LEFT");
     const CTRL_PHONE_RIGHT: Control = Control::named("INPUT_CELLPHONE_RIGHT");
-    const CTRL_PHONE_SELECT: Control = Control::named("INPUT_CELLPHONE_SELECT");
     const CTRL_PHONE_CANCEL: Control = Control::named("INPUT_CELLPHONE_CANCEL");
 
-    const PAGE_SWITCH_DEBOUNCE_MS: u64 = 220;
+    // Win32 virtual keys sampled directly via `viper::host::async_key_state` (so Q/E, [/],
+    // PageUp/PageDown, and Arrow keys work even while GTA VI's cellphone disables frontend controls).
+    const VK_BACK: i32 = 0x08;
+    const VK_ESCAPE: i32 = 0x1B;
+    const VK_PRIOR: i32 = 0x21; // Page Up
+    const VK_NEXT: i32 = 0x22; // Page Down
+    const VK_LEFT: i32 = 0x25;
+    const VK_RIGHT: i32 = 0x27;
+    const VK_Q: i32 = 0x51;
+    const VK_E: i32 = 0x45;
+    const VK_OEM_4: i32 = 0xDB; // '['
+    const VK_OEM_6: i32 = 0xDD; // ']'
+
     const PAGE_INDICATOR_MS: u32 = 2200;
 
     fn apps_per_page_preset_index(n: usize) -> usize {
@@ -180,8 +193,18 @@ mod runtime {
         };
 
         if switched {
-            let _ = hooks::trigger_home_refresh();
-            let indicator = format_page_indicator(active, total, false);
+            let refreshed = hooks::trigger_home_refresh();
+            viper::log!(
+                "phone-app-organizer: switched to page {}/{} (refreshed={})",
+                active + 1,
+                total,
+                refreshed
+            );
+            let indicator = if refreshed {
+                format_page_indicator(active, total, false)
+            } else {
+                format!("{} (reopen phone)", format_page_indicator(active, total, false))
+            };
             let _ = g.help_text(&indicator, PAGE_INDICATOR_MS);
             Ok(())
         } else if quiet_if_single {
@@ -380,113 +403,116 @@ mod runtime {
     // In-Game Swipe / LB-RB / Q-E Page Switch Poller
     // =========================================================================
 
+    #[inline]
+    fn sample_vk(focused: bool, vk: i32) -> (bool, bool) {
+        if !focused || viper::input::chord_held(vk as u8) {
+            return (false, false);
+        }
+        viper::host::async_key_state(vk)
+    }
+
     struct SwipePoller {
-        prev_lb: bool,
-        prev_rb: bool,
-        prev_left: bool,
-        prev_right: bool,
-        prev_select: bool,
-        prev_cancel: bool,
-        last_switch_ms: u64,
+        detector: SwipeDetector,
         last_epoch: u32,
     }
 
     impl SwipePoller {
         fn new() -> Self {
             Self {
-                prev_lb: false,
-                prev_rb: false,
-                prev_left: false,
-                prev_right: false,
-                prev_select: false,
-                prev_cancel: false,
-                last_switch_ms: 0,
+                detector: SwipeDetector::new(),
                 last_epoch: 0,
             }
         }
 
         fn tick(&mut self, g: &Game<'_>) -> Result<Flow> {
-            let lb = controls::pressed(g, CTRL_FRONTEND_LB);
-            let rb = controls::pressed(g, CTRL_FRONTEND_RB);
-            let left = controls::pressed(g, CTRL_PHONE_LEFT);
-            let right = controls::pressed(g, CTRL_PHONE_RIGHT);
-            let select = controls::pressed(g, CTRL_PHONE_SELECT);
-            let cancel = controls::pressed(g, CTRL_PHONE_CANCEL);
-
-            let lb_edge = lb && !self.prev_lb;
-            let rb_edge = rb && !self.prev_rb;
-            let left_edge = left && !self.prev_left;
-            let right_edge = right && !self.prev_right;
-            let select_edge = select && !self.prev_select;
-            let cancel_edge = cancel && !self.prev_cancel;
-
-            self.prev_lb = lb;
-            self.prev_rb = rb;
-            self.prev_left = left;
-            self.prev_right = right;
-            self.prev_select = select;
-            self.prev_cancel = cancel;
-
-            // Never interfere while any VIper Mod Menu is open.
-            if viper::host::any_menu_blocking() {
-                return Ok(Flow::Continue);
-            }
-
-            if !hooks::is_on_home_screen() {
-                return Ok(Flow::Continue);
-            }
-
-            // Leaving the home screen (closing phone or launching an app).
-            if cancel_edge || select_edge {
-                hooks::set_on_home_screen(false);
-                return Ok(Flow::Continue);
-            }
-
             let now = g.now_ms();
+            let focused_win = viper::host::focused_window().is_some();
+
+            // Physical controller (XInput + DualSense/GameInput via VIper bus) — works even when
+            // GTA VI's cellphone script disables `INPUT_FRONTEND_LB` / `INPUT_FRONTEND_RB`.
+            let pad_state = pad::read_game_pad(now);
+
+            // Physical keyboard (`GetAsyncKeyState` with tap-latch low bit — never misses quick taps).
+            let (q_d, q_t) = sample_vk(focused_win, VK_Q);
+            let (lbk_d, lbk_t) = sample_vk(focused_win, VK_OEM_4);
+            let (pu_d, pu_t) = sample_vk(focused_win, VK_PRIOR);
+
+            let (e_d, e_t) = sample_vk(focused_win, VK_E);
+            let (rbk_d, rbk_t) = sample_vk(focused_win, VK_OEM_6);
+            let (pd_d, pd_t) = sample_vk(focused_win, VK_NEXT);
+
+            let (kl_d, kl_t) = sample_vk(focused_win, VK_LEFT);
+            let (kr_d, kr_t) = sample_vk(focused_win, VK_RIGHT);
+            let (esc_d, _) = sample_vk(focused_win, VK_ESCAPE);
+            let (bs_d, _) = sample_vk(focused_win, VK_BACK);
+
+            // Game-control fallback for custom remappers / virtual pads.
+            let ctrl_lb = controls::pressed(g, CTRL_FRONTEND_LB);
+            let ctrl_rb = controls::pressed(g, CTRL_FRONTEND_RB);
+            let ctrl_left = controls::pressed(g, CTRL_PHONE_LEFT);
+            let ctrl_right = controls::pressed(g, CTRL_PHONE_RIGHT);
+            let ctrl_cancel = controls::pressed(g, CTRL_PHONE_CANCEL);
+
+            let inputs = SwipeInputs {
+                prev_down: pad_state.is_button_down(PadButton::Lb) || q_d || lbk_d || pu_d || ctrl_lb,
+                prev_tapped: q_t || lbk_t || pu_t,
+                next_down: pad_state.is_button_down(PadButton::Rb) || e_d || rbk_d || pd_d || ctrl_rb,
+                next_tapped: e_t || rbk_t || pd_t,
+                left_down: pad_state.is_down(PadButton::Left) || kl_d || ctrl_left,
+                left_tapped: kl_t,
+                right_down: pad_state.is_down(PadButton::Right) || kr_d || ctrl_right,
+                right_tapped: kr_t,
+                cancel_down: pad_state.is_button_down(PadButton::B) || esc_d || bs_d || ctrl_cancel,
+            };
+
+            let menu_blocking = viper::host::any_menu_blocking();
+            let on_home = hooks::is_on_home_screen();
             let epoch = hooks::home_refresh_epoch();
-            let (swipe_enabled, active_page, page_count, first_app, last_app) = {
+            let (swipe_enabled, active_page, page_count, active_page_len, first_app, last_app) = {
                 let st = STATE.lock();
                 (
                     st.config.swipe_switch,
                     st.active_page,
                     st.page_count,
+                    st.active_page_apps.len(),
                     st.active_page_apps.first().copied().unwrap_or(0),
                     st.active_page_apps.last().copied().unwrap_or(0),
                 )
             };
 
             // Show subtle page indicator when the phone home screen opens with >1 page.
-            if epoch != self.last_epoch {
+            if on_home && !menu_blocking && epoch != self.last_epoch {
                 self.last_epoch = epoch;
-                if page_count > 1 && now.saturating_sub(self.last_switch_ms) > 400 {
+                if page_count > 1 && now.saturating_sub(self.detector.last_switch_ms()) > 400 {
                     let indicator = format_page_indicator(active_page, page_count, swipe_enabled);
                     let _ = g.help_text(&indicator, PAGE_INDICATOR_MS);
                 }
             }
 
-            if !swipe_enabled || page_count <= 1 {
-                return Ok(Flow::Continue);
-            }
-            if now.saturating_sub(self.last_switch_ms) < PAGE_SWITCH_DEBOUNCE_MS {
-                return Ok(Flow::Continue);
-            }
+            let decision = self.detector.poll(
+                inputs,
+                SwipeContext {
+                    now_ms: now,
+                    menu_blocking,
+                    on_home_screen: on_home,
+                    swipe_enabled,
+                    page_count,
+                    active_page_len,
+                    first_app,
+                    last_app,
+                    focused_app: hooks::focused_app_id(),
+                    focused_slot: hooks::focused_slot(),
+                },
+            );
 
-            let focused = hooks::focused_app_id();
-            let delta = if lb_edge {
-                -1
-            } else if rb_edge {
-                1
-            } else if left_edge && focused != 0 && focused == first_app {
-                -1
-            } else if right_edge && focused != 0 && focused == last_app {
-                1
-            } else {
-                0
-            };
-
-            if delta != 0 {
-                self.last_switch_ms = now;
-                let _ = action_switch_page(g, delta, true);
+            match decision {
+                SwipeDecision::None => {}
+                SwipeDecision::CancelHome => {
+                    hooks::set_on_home_screen(false);
+                }
+                SwipeDecision::SwitchPage(delta) => {
+                    let _ = action_switch_page(g, delta, true);
+                }
             }
 
             Ok(Flow::Continue)
@@ -898,7 +924,7 @@ mod runtime {
                 }
             }
             let mut poller = SwipePoller::new();
-            g.every(50, move |g| poller.tick(g));
+            g.every(25, move |g| poller.tick(g));
             Ok(())
         });
 

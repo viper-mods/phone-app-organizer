@@ -6,7 +6,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use viper::host::Mutex;
 
@@ -48,12 +48,18 @@ impl OrganizerState {
 pub static STATE: Mutex<OrganizerState> = Mutex::new(OrganizerState::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FOCUSED_APP_ID: AtomicU32 = AtomicU32::new(0);
+static FOCUSED_SLOT: AtomicI32 = AtomicI32::new(-1);
 static ON_HOME_SCREEN: AtomicBool = AtomicBool::new(false);
 static HOME_REFRESH_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// Returns the most recently focused `_cellphoneAppId` (lock-free).
 pub fn focused_app_id() -> u32 {
     FOCUSED_APP_ID.load(Ordering::Acquire)
+}
+
+/// Returns the most recently focused 0-based tile slot index on the active page, or `-1` if unknown.
+pub fn focused_slot() -> i32 {
+    FOCUSED_SLOT.load(Ordering::Acquire)
 }
 
 /// Returns `true` when the player is currently viewing the phone home screen.
@@ -97,8 +103,8 @@ mod imp {
 
     use crate::layout::{
         classify_path, resolve_layout_for_page, IncomingTile, CHANNEL_CELLPHONE_CI,
-        CHANNEL_CELLPHONE_CS, EV_TYPE_ITEM_FOCUSED, HASH_HOMESCREEN_DYNAMIC_APP_LIST,
-        HASH_UI_HOMESCREEN_APP,
+        CHANNEL_CELLPHONE_CS, EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_FOCUSED, EV_TYPE_PHONE_EXITED,
+        HASH_HOMESCREEN_DYNAMIC_APP_LIST, HASH_UI_HOMESCREEN_APP,
     };
 
     // =========================================================================
@@ -222,6 +228,8 @@ mod imp {
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static HOOKED: AtomicBool = AtomicBool::new(false);
     static CAN_NOTIFY: AtomicBool = AtomicBool::new(false);
+    static LOGGED_NOTIFY_ERR: AtomicBool = AtomicBool::new(false);
+    static LAST_LOGGED_PAGES: AtomicU32 = AtomicU32::new(0);
 
     static ORIG_FULL_REFRESH: AtomicUsize = AtomicUsize::new(0);
     static ORIG_CREATE_ITEM: AtomicUsize = AtomicUsize::new(0);
@@ -569,7 +577,22 @@ mod imp {
             };
 
             ON_HOME_SCREEN.store(true, Ordering::Release);
+            FOCUSED_SLOT.store(0, Ordering::Release);
             HOME_REFRESH_EPOCH.fetch_add(1, Ordering::AcqRel);
+
+            let prev_pages = LAST_LOGGED_PAGES.swap(resolution.page_count as u32, Ordering::AcqRel);
+            if prev_pages != resolution.page_count as u32 {
+                viper::log!(
+                    "phone-app-organizer: captured {} tile(s) -> {} page(s), showing page {}/{} ({} tiles, {} reloc, can_notify={})",
+                    incoming.len(),
+                    resolution.page_count,
+                    resolution.active_page + 1,
+                    resolution.page_count,
+                    resolution.replay_indices.len(),
+                    resolution.relocated_count,
+                    CAN_NOTIFY.load(Ordering::Acquire),
+                );
+            }
 
             let create_orig = ORIG_CREATE_ITEM.load(Ordering::Acquire);
             if create_orig != 0 {
@@ -631,7 +654,10 @@ mod imp {
                         } else {
                             0x5041_0000u32.wrapping_add(insert_idx)
                         };
-                        (fallback_id, desc.data_context as u64, false)
+                        let fallback_ctx = (desc.data_context as u64)
+                            ^ ((insert_idx as u64).wrapping_shl(32))
+                            ^ (desc.template_hash as u64);
+                        (fallback_id, fallback_ctx, true)
                     };
 
                 CAPTURE_BUF.lock().push(BufferedTile {
@@ -661,9 +687,18 @@ mod imp {
             && is_valid_ptr(event_ptr)
         {
             if let Some(ev) = read_mem::<UiScriptEvent>(event_ptr) {
-                if ev.event_hash == EV_TYPE_ITEM_FOCUSED && ev.hash_param != 0 {
-                    FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
+                if ev.event_hash == EV_TYPE_ITEM_FOCUSED {
+                    if ev.hash_param != 0 {
+                        FOCUSED_APP_ID.store(ev.hash_param, Ordering::Release);
+                    }
+                    if ev.int_param >= 0 {
+                        FOCUSED_SLOT.store(ev.int_param, Ordering::Release);
+                    }
                     ON_HOME_SCREEN.store(true, Ordering::Release);
+                } else if ev.event_hash == EV_TYPE_APP_LAUNCHED
+                    || ev.event_hash == EV_TYPE_PHONE_EXITED
+                {
+                    ON_HOME_SCREEN.store(false, Ordering::Release);
                 }
             }
         }
@@ -753,6 +788,11 @@ mod imp {
             }
         }
 
+        parts.push(if can_notify {
+            String::from("notify:ok")
+        } else {
+            String::from("notify:off")
+        });
         let summary = parts.join(", ");
         {
             let mut st = STATE.lock();
@@ -767,6 +807,9 @@ mod imp {
     /// `UIDataModelMgr` is ready. Returns `true` if a notification was dispatched.
     pub fn trigger_home_refresh() -> bool {
         if !CAN_NOTIFY.load(Ordering::Acquire) {
+            if !LOGGED_NOTIFY_ERR.swap(true, Ordering::AcqRel) {
+                viper::log!("phone-app-organizer: trigger_home_refresh skipped (CAN_NOTIFY=false)");
+            }
             return false;
         }
         let b = BASE.load(Ordering::Acquire);
@@ -774,9 +817,19 @@ mod imp {
             return false;
         }
         let Some(ui_mgr) = read_mem::<usize>(b + RVA_UI_DATAMODEL_MGR_PTR) else {
+            if !LOGGED_NOTIFY_ERR.swap(true, Ordering::AcqRel) {
+                viper::log!("phone-app-organizer: trigger_home_refresh skipped (ui_mgr unreadable)");
+            }
             return false;
         };
         if !is_valid_ptr(ui_mgr) || read_mem::<u8>(ui_mgr + 0x82B10) != Some(1) {
+            if !LOGGED_NOTIFY_ERR.swap(true, Ordering::AcqRel) {
+                viper::log!(
+                    "phone-app-organizer: trigger_home_refresh skipped (ui_mgr={:#x}, ready={:?})",
+                    ui_mgr,
+                    read_mem::<u8>(ui_mgr + 0x82B10)
+                );
+            }
             return false;
         }
         let path = [HASH_UI_HOMESCREEN_APP, HASH_HOMESCREEN_DYNAMIC_APP_LIST];

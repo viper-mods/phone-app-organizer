@@ -12,6 +12,10 @@ pub const HASH_HOMESCREEN_DYNAMIC_APP_LIST: u32 = 0x5BB4_C195; // joaat("_homeSc
 pub const CHANNEL_CELLPHONE_CI: u32 = 0xC44A_10D7; // joaat("cellphone") / CELLPHONE CI
 pub const CHANNEL_CELLPHONE_CS: u32 = 0xF8B7_61CE; // CELLPHONE CS
 pub const EV_TYPE_ITEM_FOCUSED: u32 = 0x9847_50E7; // EVENT_FOCUS
+pub const EV_TYPE_ITEM_FOCUS_LOST: u32 = 0xDA4D_50F6; // EVENT_FOCUS_LOST
+pub const EV_TYPE_ITEM_SELECTED: u32 = 0xB841_988C; // EVENT_SELECT
+pub const EV_TYPE_APP_LAUNCHED: u32 = 0xE15D_E0A1; // EVENT_LAUNCH
+pub const EV_TYPE_PHONE_EXITED: u32 = 0xDE4D_21CB; // EVENT_EXIT
 
 /// Default number of apps per phone home screen page (classic 3x3 phone grid).
 pub const DEFAULT_APPS_PER_PAGE: usize = 9;
@@ -61,17 +65,15 @@ pub fn classify_path(hashes: &[u32], fallback_slot: u32) -> (u32, u64, bool) {
     }
     let ctx_key = hash_path_u64(hashes);
     if hashes[0] == HASH_UI_HOMESCREEN_APP {
-        let app_id = if hashes.len() >= 3 && hashes[2] != 0 {
-            hashes[2]
+        if hashes.len() >= 3 && hashes[2] != 0 {
+            (hashes[2], ctx_key, false)
         } else {
-            (ctx_key as u32) ^ ((ctx_key >> 32) as u32)
-        };
-        let app_id = if app_id == 0 {
-            0x5041_0000u32.wrapping_add(fallback_slot)
-        } else {
-            app_id
-        };
-        (app_id, ctx_key, false)
+            // Generic home-list path without a distinct item segment: fold `fallback_slot`
+            // into both ID and context key so distinct tiles are never falsely deduplicated.
+            let app_id = 0x5041_0000u32.wrapping_add(fallback_slot);
+            let slot_ctx = ctx_key ^ ((fallback_slot as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            (app_id, slot_ctx, false)
+        }
     } else {
         let app_id = if hashes[0] != 0 {
             hashes[0]
@@ -125,6 +127,11 @@ pub fn known_app_name(app_id: u32) -> Option<&'static str> {
         (joaat(b"ViceHustle"), "Vice Hustle"),
         (joaat(b"ViceHustleRoot"), "Vice Hustle"),
         (joaat(b"vice_hustle"), "Vice Hustle"),
+        (joaat(b"trap"), "Trap App"),
+        (joaat(b"Trap"), "Trap App"),
+        (joaat(b"TrapApp"), "Trap App"),
+        (joaat(b"TrapAppRoot"), "Trap App"),
+        (joaat(b"trap_app"), "Trap App"),
     ];
 
     for &(hash, name) in KNOWN {
@@ -163,6 +170,142 @@ pub fn format_page_indicator(active_page: usize, page_count: usize, include_hint
         format!("Phone Page {}/{}  {}  (LB/RB or Q/E)", cur + 1, total, dots)
     } else {
         format!("Phone Page {}/{}  {}", cur + 1, total, dots)
+    }
+}
+
+/// Minimum interval (ms) between consecutive page switches.
+pub const PAGE_SWITCH_DEBOUNCE_MS: u64 = 220;
+
+/// Combined physical controller, keyboard, and game-control inputs sampled on one tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwipeInputs {
+    /// Held state for previous-page triggers (LB/L1, Q, `[`, PageUp, or `INPUT_FRONTEND_LB`).
+    pub prev_down: bool,
+    /// Latch/tap signal from `GetAsyncKeyState` low bit for previous-page keys (never misses fast taps).
+    pub prev_tapped: bool,
+    /// Held state for next-page triggers (RB/R1, E, `]`, PageDown, or `INPUT_FRONTEND_RB`).
+    pub next_down: bool,
+    /// Latch/tap signal from `GetAsyncKeyState` low bit for next-page keys.
+    pub next_tapped: bool,
+    /// Held state for directional Left (D-pad/Stick Left, Left Arrow, or `INPUT_CELLPHONE_LEFT`).
+    pub left_down: bool,
+    /// Latch/tap signal for Left Arrow.
+    pub left_tapped: bool,
+    /// Held state for directional Right (D-pad/Stick Right, Right Arrow, or `INPUT_CELLPHONE_RIGHT`).
+    pub right_down: bool,
+    /// Latch/tap signal for Right Arrow.
+    pub right_tapped: bool,
+    /// Held state for phone cancel/close (B/Circle, Esc, Backspace, or `INPUT_CELLPHONE_CANCEL`).
+    pub cancel_down: bool,
+}
+
+/// Home-screen context passed to [`SwipeDetector::poll`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwipeContext {
+    pub now_ms: u64,
+    pub menu_blocking: bool,
+    pub on_home_screen: bool,
+    pub swipe_enabled: bool,
+    pub page_count: usize,
+    pub active_page_len: usize,
+    pub first_app: u32,
+    pub last_app: u32,
+    pub focused_app: u32,
+    pub focused_slot: i32,
+}
+
+/// Outcome of one [`SwipeDetector::poll`] tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeDecision {
+    None,
+    /// Player pressed cancel while on the home screen -> close home-screen tracking.
+    CancelHome,
+    /// Switch active page by `delta` (`-1` or `+1`).
+    SwitchPage(isize),
+}
+
+/// Stateful rising-edge + tap-latch detector for multi-page phone switching.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SwipeDetector {
+    prev_prev: bool,
+    prev_next: bool,
+    prev_left: bool,
+    prev_right: bool,
+    prev_cancel: bool,
+    last_switch_ms: u64,
+}
+
+impl SwipeDetector {
+    pub const fn new() -> Self {
+        Self {
+            prev_prev: false,
+            prev_next: false,
+            prev_left: false,
+            prev_right: false,
+            prev_cancel: false,
+            last_switch_ms: 0,
+        }
+    }
+
+    pub const fn last_switch_ms(&self) -> u64 {
+        self.last_switch_ms
+    }
+
+    /// Evaluates one input tick and returns whether to switch pages or clear home-screen state.
+    pub fn poll(&mut self, input: SwipeInputs, ctx: SwipeContext) -> SwipeDecision {
+        let prev_edge = (input.prev_down && !self.prev_prev) || (input.prev_tapped && !self.prev_prev);
+        let next_edge = (input.next_down && !self.prev_next) || (input.next_tapped && !self.prev_next);
+        let left_edge = (input.left_down && !self.prev_left) || (input.left_tapped && !self.prev_left);
+        let right_edge = (input.right_down && !self.prev_right) || (input.right_tapped && !self.prev_right);
+        let cancel_edge = input.cancel_down && !self.prev_cancel;
+
+        self.prev_prev = input.prev_down;
+        self.prev_next = input.next_down;
+        self.prev_left = input.left_down;
+        self.prev_right = input.right_down;
+        self.prev_cancel = input.cancel_down;
+
+        if ctx.menu_blocking || !ctx.on_home_screen {
+            return SwipeDecision::None;
+        }
+
+        if cancel_edge {
+            return SwipeDecision::CancelHome;
+        }
+
+        if !ctx.swipe_enabled || ctx.page_count <= 1 {
+            return SwipeDecision::None;
+        }
+
+        if ctx.now_ms.saturating_sub(self.last_switch_ms) < PAGE_SWITCH_DEBOUNCE_MS {
+            return SwipeDecision::None;
+        }
+
+        let at_first = ctx.focused_slot == 0
+            || (ctx.focused_app != 0 && ctx.focused_app == ctx.first_app);
+        let at_last = (ctx.active_page_len > 0
+            && ctx.focused_slot >= 0
+            && (ctx.focused_slot as usize) + 1 == ctx.active_page_len)
+            || (ctx.focused_app != 0 && ctx.focused_app == ctx.last_app);
+
+        let delta = if prev_edge && !next_edge {
+            -1
+        } else if next_edge && !prev_edge {
+            1
+        } else if left_edge && !right_edge && at_first {
+            -1
+        } else if right_edge && !left_edge && at_last {
+            1
+        } else {
+            0
+        };
+
+        if delta != 0 {
+            self.last_switch_ms = ctx.now_ms;
+            SwipeDecision::SwitchPage(delta)
+        } else {
+            SwipeDecision::None
+        }
     }
 }
 
@@ -1135,5 +1278,240 @@ mod tests {
         assert_eq!(cfg.apps_per_page, 6);
         assert!(!cfg.page_wrap);
         assert!(!cfg.swipe_switch);
+    }
+
+    #[test]
+    fn generic_home_paths_are_not_falsely_deduplicated() {
+        // Two distinct tiles whose PathDataContext only has [UiHomeScreenApp, _homeScreenDynamicAppList]
+        // (no 3rd segment) must get distinct (app_id, data_context_key) so neither is dropped.
+        let generic_path = [HASH_UI_HOMESCREEN_APP, HASH_HOMESCREEN_DYNAMIC_APP_LIST];
+        let (id0, ctx0, custom0) = classify_path(&generic_path, 9);
+        let (id1, ctx1, custom1) = classify_path(&generic_path, 10);
+        assert!(!custom0 && !custom1);
+        assert_ne!(id0, id1);
+        assert_ne!(ctx0, ctx1);
+
+        let incoming = [
+            tile(id0, ctx0, 9, false),
+            tile(id1, ctx1, 10, false),
+        ];
+        let res = resolve_layout(&incoming, &LayoutConfig::default());
+        assert_eq!(res.dedup_dropped, 0);
+        assert_eq!(res.replay_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn trap_app_and_panda_mart_on_page_2_are_reachable_after_page_switch() {
+        let panda = joaat(b"PandaMartRoot");
+        let trap = joaat(b"TrapAppRoot");
+        assert_eq!(format_app_name(panda), "Panda Mart");
+        assert_eq!(format_app_name(trap), "Trap App");
+
+        // 9 stock apps + Panda Mart + Trap App = 11 apps -> Page 1 (9), Page 2 (2).
+        let mut incoming = Vec::new();
+        for i in 0..9u32 {
+            incoming.push(tile(0x3000 + i, 3000 + i as u64, i, false));
+        }
+        incoming.push(tile(panda, 0xCAFE_0001, 9, true));
+        incoming.push(tile(trap, 0xCAFE_0002, 10, true));
+
+        let cfg = LayoutConfig::default();
+        let p0 = resolve_layout_for_page(&incoming, &cfg, 0);
+        assert_eq!(p0.page_count, 2);
+        assert_eq!(p0.page_counts, vec![9, 2]);
+        assert_eq!(p0.replay_indices.len(), 9);
+
+        // Switching to Page 2 replays Panda Mart (idx 9) and Trap App (idx 10).
+        let next_page = step_page(p0.active_page, p0.page_count, 1, cfg.page_wrap).unwrap();
+        assert_eq!(next_page, 1);
+        let p1 = resolve_layout_for_page(&incoming, &cfg, next_page);
+        assert_eq!(p1.active_page, 1);
+        assert_eq!(p1.replay_indices, vec![9, 10]);
+        assert_eq!(p1.discovered[9].app_id, panda);
+        assert_eq!(p1.discovered[9].page, 1);
+        assert_eq!(p1.discovered[9].slot, 0);
+        assert_eq!(p1.discovered[10].app_id, trap);
+        assert_eq!(p1.discovered[10].page, 1);
+        assert_eq!(p1.discovered[10].slot, 1);
+    }
+
+    #[test]
+    fn swipe_detector_handles_lb_rb_qe_fast_taps_and_debounce() {
+        let mut det = SwipeDetector::new();
+        let base_ctx = SwipeContext {
+            now_ms: 1000,
+            menu_blocking: false,
+            on_home_screen: true,
+            swipe_enabled: true,
+            page_count: 2,
+            active_page_len: 9,
+            first_app: 0x1000,
+            last_app: 0x1008,
+            focused_app: 0x1004,
+            focused_slot: 4,
+        };
+
+        // Press RB / E -> switches +1.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    next_down: true,
+                    ..Default::default()
+                },
+                base_ctx
+            ),
+            SwipeDecision::SwitchPage(1)
+        );
+
+        // Holding RB / E on next tick does NOT spam.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    next_down: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 1500,
+                    ..base_ctx
+                }
+            ),
+            SwipeDecision::None
+        );
+
+        // Release RB / E.
+        assert_eq!(
+            det.poll(
+                SwipeInputs::default(),
+                SwipeContext {
+                    now_ms: 1550,
+                    ..base_ctx
+                }
+            ),
+            SwipeDecision::None
+        );
+
+        // Fast tap of Q between ticks (prev_down=false, prev_tapped=true) -> switches -1!
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    prev_tapped: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 1600,
+                    ..base_ctx
+                }
+            ),
+            SwipeDecision::SwitchPage(-1)
+        );
+
+        // Debounce blocks another switch within 220ms.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    next_tapped: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 1700,
+                    ..base_ctx
+                }
+            ),
+            SwipeDecision::None
+        );
+
+        // Menu blocking suppresses switching.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    next_down: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 2500,
+                    menu_blocking: true,
+                    ..base_ctx
+                }
+            ),
+            SwipeDecision::None
+        );
+    }
+
+    #[test]
+    fn swipe_detector_edge_swipe_by_slot_and_app_id_and_cancel() {
+        let mut det = SwipeDetector::new();
+        let mid_ctx = SwipeContext {
+            now_ms: 1000,
+            menu_blocking: false,
+            on_home_screen: true,
+            swipe_enabled: true,
+            page_count: 2,
+            active_page_len: 9,
+            first_app: 0xA000,
+            last_app: 0xA008,
+            focused_app: 0x9999, // mismatched hash_param (different ID space from classify_path)
+            focused_slot: 4,
+        };
+
+        // Middle tile: Right does NOT switch pages.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    right_down: true,
+                    ..Default::default()
+                },
+                mid_ctx
+            ),
+            SwipeDecision::None
+        );
+        det.poll(SwipeInputs::default(), SwipeContext { now_ms: 1050, ..mid_ctx });
+
+        // Last tile by focused_slot (8 == active_page_len - 1), even when focused_app != last_app!
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    right_down: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 1400,
+                    focused_slot: 8,
+                    ..mid_ctx
+                }
+            ),
+            SwipeDecision::SwitchPage(1)
+        );
+        det.poll(SwipeInputs::default(), SwipeContext { now_ms: 1450, ..mid_ctx });
+
+        // First tile by focused_slot (0): Left switches -1.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    left_down: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 1800,
+                    focused_slot: 0,
+                    ..mid_ctx
+                }
+            ),
+            SwipeDecision::SwitchPage(-1)
+        );
+
+        // Cancel clears home-screen tracking.
+        assert_eq!(
+            det.poll(
+                SwipeInputs {
+                    cancel_down: true,
+                    ..Default::default()
+                },
+                SwipeContext {
+                    now_ms: 2100,
+                    ..mid_ctx
+                }
+            ),
+            SwipeDecision::CancelHome
+        );
     }
 }
