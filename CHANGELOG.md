@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.0-beta.6
+
+- **Fixed Off-by-1 Label & Launch Mismatch on Relocated Tiles (e.g. `911` Showing `"Settings"`, Panda Mart Not Opening)**: When a colliding mod app was auto-relocated (e.g. from colliding slot `13` to visual slot `14`), `v0.2.0-beta.5` stored its colliding `requested_slot` (`13`) in `ActiveSlotMapping`, causing `PushEvent` to remap slot `14` right back onto slot `13` (`Settings`) and shift subsequent tiles. Relocated tiles now map to their unique `global_slot` via `LayoutResolution::replay_target_slots`, preserving 1:1 visual highlight, bottom label pill, and launch dispatch for every stock and VISE app across all pages.
+
 ## v0.2.0-beta.5
 
 - **Fixed Custom VISE App (Panda Mart / Trap App) Invisible / Sporadic Launch**: Custom VISE apps open directly on `EVENT_SELECT` (`0xB841_988C`) without firing `EVENT_LAUNCH` (`0xE15D_E0A1`), which left `ON_HOME_SCREEN = true` while the app was open — causing `SwipePoller` to trigger `trigger_home_refresh()` over the opened app (hiding its overlay while its script stayed active and processed `A` presses) and causing `PushEvent` to remap the app's own internal UI events. `EVENT_SELECT` now immediately clears `ON_HOME_SCREEN` (with a one-shot `PendingLaunch` handoff so stock apps' `EVENT_LAUNCH` still remaps cleanly).

@@ -616,6 +616,11 @@ pub struct LayoutResolution {
     /// Indices into the original `incoming` slice for the ACTIVE page only, in the
     /// exact order to replay `CreateAndInsertUIItem` with sequential slots `0, 1, 2, ...`.
     pub replay_indices: Vec<usize>,
+    /// Target `_homeScreenDynamicAppList` slot for each entry in `replay_indices`.
+    /// Non-relocated tiles keep their unique `requested_slot`; relocated tiles use their
+    /// unique `global_slot` so a colliding mod app NEVER remaps back onto the stock app
+    /// (e.g. `Settings`) whose slot it originally collided with.
+    pub replay_target_slots: Vec<u32>,
     /// Clamped 0-based active page index (`0..page_count`).
     pub active_page: usize,
     /// Total number of non-empty pages (`>= 1` whenever there is at least one visible app).
@@ -812,10 +817,25 @@ pub fn resolve_layout_for_page(
     let active_page = requested_page.min(page_count - 1);
     let page_counts: Vec<usize> = buckets.iter().map(|b| b.len()).collect();
 
-    // 5. Build active-page replay indices & full discovered snapshot across all pages.
+    // 5. Build active-page replay indices, unique target slots, & full discovered snapshot.
     let replay_indices: Vec<usize> = buckets
         .get(active_page)
         .map(|b| b.iter().map(|&(inc_idx, _, _)| inc_idx).collect())
+        .unwrap_or_default();
+
+    let replay_target_slots: Vec<u32> = buckets
+        .get(active_page)
+        .map(|b| {
+            b.iter()
+                .map(|&(inc_idx, relocated, global_slot)| {
+                    if relocated {
+                        global_slot as u32
+                    } else {
+                        incoming[inc_idx].requested_slot
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default();
 
     let total_visible: usize = buckets.iter().map(|b| b.len()).sum();
@@ -857,6 +877,7 @@ pub fn resolve_layout_for_page(
 
     LayoutResolution {
         replay_indices,
+        replay_target_slots,
         active_page,
         page_count,
         page_counts,
@@ -1911,5 +1932,73 @@ mod tests {
         );
         assert!(back_home.on_home_screen);
         assert_eq!(back_home.remap_int_param, Some(10));
+    }
+
+    #[test]
+    fn sixteen_tile_grid_colliding_911_never_remaps_onto_settings_and_pandamart_opens() {
+        // Exact scenario from seandiaz's screenshot:
+        // 14 stock apps (0..=13, with Settings at 13), plus 911 colliding on slot 13,
+        // Panda Mart at 15, and Page 2 holding Trap App (16) + PandaKea (17) in 4x4 (16/page).
+        let settings = joaat(b"settings");
+        let app_911 = joaat(b"app911");
+        let panda = joaat(b"PandaMartRoot");
+        let trap = joaat(b"TrapAppRoot");
+        let pandakea = joaat(b"PandaKeaRoot");
+
+        let mut incoming = Vec::new();
+        for i in 0..13u32 {
+            incoming.push(tile(0x4000 + i, 4000 + i as u64, i, false));
+        }
+        incoming.push(tile(settings, 4013, 13, false));
+        incoming.push(tile(app_911, 4014, 13, true)); // collides with Settings on slot 13!
+        incoming.push(tile(panda, 4015, 15, true));
+        incoming.push(tile(trap, 4016, 16, true));
+        incoming.push(tile(pandakea, 4017, 17, true));
+
+        let cfg = LayoutConfig {
+            apps_per_page: 16,
+            auto_relocate: true,
+            ..LayoutConfig::default()
+        };
+
+        // Page 1 (16 tiles): Settings=13, 911=14 (relocated!), Panda Mart=15.
+        let p0 = resolve_layout_for_page(&incoming, &cfg, 0);
+        assert_eq!(p0.page_count, 2);
+        assert_eq!(p0.page_counts, vec![16, 2]);
+        assert_eq!(p0.replay_target_slots[13], 13); // Settings -> 13
+        assert_eq!(p0.replay_target_slots[14], 14); // 911 -> 14 (NOT 13 = Settings!)
+        assert_eq!(p0.replay_target_slots[15], 15); // Panda Mart -> 15
+
+        let p0_slots: Vec<ActiveSlotMapping> = p0
+            .replay_indices
+            .iter()
+            .zip(p0.replay_target_slots.iter())
+            .map(|(&idx, &target)| ActiveSlotMapping {
+                app_id: incoming[idx].app_id,
+                requested_slot: target,
+                is_custom: incoming[idx].is_custom,
+            })
+            .collect();
+
+        // Highlighting 911 (visual slot 14) must NOT remap to 13 (Settings)!
+        assert_eq!(remap_event_slot(14, app_911, &p0_slots), None);
+        // Clicking Panda Mart (visual slot 15) must NOT remap to 14 or 13!
+        assert_eq!(remap_event_slot(15, panda, &p0_slots), None);
+
+        // Page 2 (2 tiles): Trap App (visual 0 -> target 16), PandaKea (visual 1 -> target 17).
+        let p1 = resolve_layout_for_page(&incoming, &cfg, 1);
+        assert_eq!(p1.replay_target_slots, vec![16, 17]);
+        let p1_slots: Vec<ActiveSlotMapping> = p1
+            .replay_indices
+            .iter()
+            .zip(p1.replay_target_slots.iter())
+            .map(|(&idx, &target)| ActiveSlotMapping {
+                app_id: incoming[idx].app_id,
+                requested_slot: target,
+                is_custom: incoming[idx].is_custom,
+            })
+            .collect();
+        assert_eq!(remap_event_slot(0, trap, &p1_slots), Some(16));
+        assert_eq!(remap_event_slot(1, pandakea, &p1_slots), Some(17));
     }
 }

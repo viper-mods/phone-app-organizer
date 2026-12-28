@@ -643,18 +643,26 @@ mod imp {
                 res
             };
 
-            // Publish lock-free visual-slot -> original VM slot mapping for `PushEvent` remapping.
+            // Publish lock-free visual-slot -> unique target VM slot mapping for `PushEvent` remapping.
+            // Relocated tiles use their unique `global_slot` (`replay_target_slots`) rather than
+            // their colliding `requested_slot`, so a relocated mod app never remaps onto another app!
             for app in &resolution.discovered {
                 record_home_known_hash(app.app_id);
             }
-            let slot_count = resolution.replay_indices.len().min(MAX_TRACKED_SLOTS);
-            for (replay_slot, &buf_idx) in resolution.replay_indices[..slot_count].iter().enumerate()
+            let slot_count = resolution
+                .replay_indices
+                .len()
+                .min(resolution.replay_target_slots.len())
+                .min(MAX_TRACKED_SLOTS);
+            for (replay_slot, (&buf_idx, &target_slot)) in resolution.replay_indices[..slot_count]
+                .iter()
+                .zip(resolution.replay_target_slots[..slot_count].iter())
+                .enumerate()
             {
                 if let Some(tile) = buffered.get(buf_idx) {
                     ACTIVE_SLOT_APP_IDS[replay_slot]
                         .store(tile.incoming.app_id, Ordering::Relaxed);
-                    ACTIVE_SLOT_REQ_SLOTS[replay_slot]
-                        .store(tile.incoming.requested_slot, Ordering::Relaxed);
+                    ACTIVE_SLOT_REQ_SLOTS[replay_slot].store(target_slot, Ordering::Relaxed);
                     ACTIVE_SLOT_CUSTOM[replay_slot]
                         .store(tile.incoming.is_custom, Ordering::Relaxed);
                 }
