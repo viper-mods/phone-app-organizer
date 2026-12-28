@@ -1,7 +1,7 @@
 [package]
 name = "phone-app-organizer"
 description = "Rearrange, hide, and auto-relocate GTA VI in-game phone home screen app icons so multiple phone-app mods (Panda Mart, Vice Hustle, Custom Radio, VISF) never overwrite each other's slots."
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["VIper Community"]

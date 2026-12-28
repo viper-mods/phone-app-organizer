@@ -635,18 +635,58 @@ pub struct LayoutResolution {
     pub relocated_count: usize,
 }
 
-/// Resolves the home screen layout for Page 0 (convenience wrapper).
-pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutResolution {
-    resolve_layout_for_page(incoming, cfg, 0)
+/// Returns `true` when `vise_core.dll` (`phone_grid_v1`) is active and the user has no
+/// explicit organizer overrides (`custom_order`, `hidden_apps`, `page_assignments`).
+///
+/// In this state, `phone-app-organizer` yields `OnFullRefresh`, `CreateAndInsertUIItem`,
+/// and `PushEvent` as a zero-overhead pass-through so VISE's native 4x4 multi-page grid
+/// (`phone_grid_v1` / `phone flow hook`) renders all VISE apps (`PandaMart`, `PandaKea`,
+/// `TRAP`, `911`) and opens their UI views with zero interference — even if an older beta
+/// saved `apps_per_page = 9` in settings.
+#[inline]
+pub fn should_defer_to_vise(vise_active: bool, cfg: &LayoutConfig) -> bool {
+    vise_active
+        && cfg.custom_order.is_empty()
+        && cfg.hidden_apps.is_empty()
+        && cfg.page_assignments.is_empty()
 }
 
-/// Deduplicates incoming home-screen tiles, applies saved custom order and hidden
-/// filters, automatically relocates colliding/new mod apps into free slots, partitions
-/// visible apps into pages, and returns the exact replay order for `requested_page`.
+/// Computes the effective `apps_per_page` taking `vise_core.dll` into account.
+/// When VISE's `phone_grid_v1` is active, organizer-side pagination is disabled (`0`)
+/// unless the user explicitly configured per-app `page_assignments`, so VISE's own
+/// 4x4 Page 2 (`PandaKea`, `TRAP`, etc.) is never sliced or made unreachable.
+#[inline]
+pub fn effective_apps_per_page(vise_active: bool, cfg: &LayoutConfig) -> usize {
+    if vise_active && cfg.page_assignments.is_empty() {
+        0
+    } else {
+        LayoutConfig::sanitize_apps_per_page(cfg.apps_per_page)
+    }
+}
+
+/// Resolves the home screen layout for Page 0 (convenience wrapper).
+pub fn resolve_layout(incoming: &[IncomingTile], cfg: &LayoutConfig) -> LayoutResolution {
+    resolve_layout_for_page_with_vise(incoming, cfg, 0, false)
+}
+
+/// Resolves the home screen layout for `requested_page` (non-VISE default wrapper).
 pub fn resolve_layout_for_page(
     incoming: &[IncomingTile],
     cfg: &LayoutConfig,
     requested_page: usize,
+) -> LayoutResolution {
+    resolve_layout_for_page_with_vise(incoming, cfg, requested_page, false)
+}
+
+/// Deduplicates incoming home-screen tiles, applies saved custom order and hidden
+/// filters, automatically relocates colliding/new mod apps into free slots, partitions
+/// visible apps into pages (deferring to VISE `phone_grid_v1` when `vise_active`),
+/// and returns the exact replay order for `requested_page`.
+pub fn resolve_layout_for_page_with_vise(
+    incoming: &[IncomingTile],
+    cfg: &LayoutConfig,
+    requested_page: usize,
+    vise_active: bool,
 ) -> LayoutResolution {
     if incoming.is_empty() {
         return LayoutResolution::default();
@@ -758,7 +798,7 @@ pub fn resolve_layout_for_page(
     }
 
     // 4. Partition visible apps into pages.
-    let apps_per_page = LayoutConfig::sanitize_apps_per_page(cfg.apps_per_page);
+    let apps_per_page = effective_apps_per_page(vise_active, cfg);
     let mut buckets: Vec<Vec<(usize, bool, usize)>> = Vec::new();
 
     if apps_per_page == 0 && cfg.page_assignments.is_empty() {
@@ -2000,5 +2040,41 @@ mod tests {
             .collect();
         assert_eq!(remap_event_slot(0, trap, &p1_slots), Some(16));
         assert_eq!(remap_event_slot(1, pandakea, &p1_slots), Some(17));
+    }
+
+    #[test]
+    fn vise_mode_defers_pagination_and_passes_through_even_with_legacy_saved_9_per_page() {
+        // Simulates seandiaz's exact saved v0.2.0-beta.1 config (`apps_per_page = 9`)
+        // alongside vise_core.dll (16-slot phone_grid_v1 with 911 & PandaMart on Page 1
+        // and PandaKea & TRAP on VISE's Page 2).
+        let legacy_cfg = LayoutConfig {
+            apps_per_page: 9,
+            ..LayoutConfig::default()
+        };
+
+        // Without custom overrides, VISE mode yields completely (zero interference).
+        assert!(should_defer_to_vise(true, &legacy_cfg));
+        assert_eq!(effective_apps_per_page(true, &legacy_cfg), 0);
+
+        // Non-VISE mode keeps organizer pagination active.
+        assert!(!should_defer_to_vise(false, &legacy_cfg));
+        assert_eq!(effective_apps_per_page(false, &legacy_cfg), 9);
+
+        // Even if the user adds a custom order under VISE, pagination still defers to
+        // VISE's 4x4 grid (all 16 tiles remain on Page 1 so VISE Page 2 stays reachable!).
+        let custom_cfg = LayoutConfig {
+            apps_per_page: 9,
+            custom_order: vec![joaat(b"PandaMartRoot")],
+            ..LayoutConfig::default()
+        };
+        assert!(!should_defer_to_vise(true, &custom_cfg));
+        assert_eq!(effective_apps_per_page(true, &custom_cfg), 0);
+
+        let incoming: Vec<IncomingTile> = (0..16u32)
+            .map(|i| tile(0x5000 + i, 5000 + i as u64, i, i >= 14))
+            .collect();
+        let res = resolve_layout_for_page_with_vise(&incoming, &custom_cfg, 0, true);
+        assert_eq!(res.page_count, 1);
+        assert_eq!(res.replay_indices.len(), 16);
     }
 }

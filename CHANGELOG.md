@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.0-beta.7
+
+- **Full VISE (`vise_core.dll`) `phone_grid_v1` Coexistence Fix**: Automatically detects `vise_core.dll` via PEB module lookup (zero PE imports). Because VISE 1.1.0+ provides its own native 4x4 multi-page phone grid (`phone_grid_v1` / `phone flow hook` / `phone item source hook`), slicing VISE's 16-slot grid with legacy saved `apps_per_page = 9` broke VISE's Page 2 (`PandaKea`, `TRAP`) and caused `PandaMart` to open invisibly behind a sliced grid. When `vise_core.dll` is loaded with no explicit custom order / hidden apps / page assignments, `phone-app-organizer` now yields as a zero-interference pass-through so `PandaMart`, `PandaKea`, `TRAP`, and `911` all appear and open natively; even with custom order/hide overrides, pagination defers to VISE's native 4x4 grid.
+
 ## v0.2.0-beta.6
 
 - **Fixed Off-by-1 Label & Launch Mismatch on Relocated Tiles (e.g. `911` Showing `"Settings"`, Panda Mart Not Opening)**: When a colliding mod app was auto-relocated (e.g. from colliding slot `13` to visual slot `14`), `v0.2.0-beta.5` stored its colliding `requested_slot` (`13`) in `ActiveSlotMapping`, causing `PushEvent` to remap slot `14` right back onto slot `13` (`Settings`) and shift subsequent tiles. Relocated tiles now map to their unique `global_slot` via `LayoutResolution::replay_target_slots`, preserving 1:1 visual highlight, bottom label pill, and launch dispatch for every stock and VISE app across all pages.

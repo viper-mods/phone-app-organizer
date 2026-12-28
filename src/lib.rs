@@ -556,7 +556,11 @@ mod runtime {
             let focused_hidden = focused != 0 && st.config.is_hidden(focused);
             drop(st);
 
-            let page_detail = format!("Page {}/{}", active_page + 1, page_count);
+            let page_detail = if hooks::is_deferring_to_vise() {
+                String::from("VISE phone_grid_v1")
+            } else {
+                format!("Page {}/{}", active_page + 1, page_count)
+            };
             let apps_detail = if reloc > 0 {
                 format!("{app_count} apps · {page_count}p · {reloc} reloc")
             } else {

@@ -51,6 +51,19 @@ static FOCUSED_APP_ID: AtomicU32 = AtomicU32::new(0);
 static FOCUSED_SLOT: AtomicI32 = AtomicI32::new(-1);
 static ON_HOME_SCREEN: AtomicBool = AtomicBool::new(false);
 static HOME_REFRESH_EPOCH: AtomicU32 = AtomicU32::new(0);
+static VISE_DETECTED: AtomicBool = AtomicBool::new(false);
+static DEFERRING_TO_VISE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if `vise_core.dll` (`phone_grid_v1`) was detected in the host process.
+pub fn is_vise_detected() -> bool {
+    VISE_DETECTED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when `phone-app-organizer` is currently passing phone UI hooks straight
+/// through to VISE's native `phone_grid_v1` (no explicit user overrides configured).
+pub fn is_deferring_to_vise() -> bool {
+    DEFERRING_TO_VISE.load(Ordering::Acquire)
+}
 
 /// Returns the most recently focused `_cellphoneAppId` (lock-free).
 pub fn focused_app_id() -> u32 {
@@ -102,10 +115,10 @@ mod imp {
     };
 
     use crate::layout::{
-        classify_path, resolve_layout_for_page, resolve_push_event, ActiveSlotMapping,
-        IncomingTile, PendingLaunch, CHANNEL_CELLPHONE_CI, CHANNEL_CELLPHONE_CS,
-        EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_SELECTED, HASH_HOMESCREEN_DYNAMIC_APP_LIST,
-        HASH_UI_HOMESCREEN_APP,
+        classify_path, resolve_layout_for_page_with_vise, resolve_push_event,
+        should_defer_to_vise, ActiveSlotMapping, IncomingTile, PendingLaunch,
+        CHANNEL_CELLPHONE_CI, CHANNEL_CELLPHONE_CS, EV_TYPE_APP_LAUNCHED, EV_TYPE_ITEM_SELECTED,
+        HASH_HOMESCREEN_DYNAMIC_APP_LIST, HASH_UI_HOMESCREEN_APP,
     };
 
     // =========================================================================
@@ -232,6 +245,19 @@ mod imp {
     static LOGGED_NOTIFY_ERR: AtomicBool = AtomicBool::new(false);
     static LAST_LOGGED_PAGES: AtomicU32 = AtomicU32::new(0);
     static REMAP_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+    static LOGGED_VISE_DEFER: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    fn detect_vise_core() -> bool {
+        if VISE_DETECTED.load(Ordering::Acquire) {
+            return true;
+        }
+        let found = unsafe { host::find_module("vise_core.dll").is_some() };
+        if found {
+            VISE_DETECTED.store(true, Ordering::Release);
+        }
+        found
+    }
 
     // Lock-free pending launch handoff (`EVENT_SELECT` -> immediate `EVENT_LAUNCH` for stock apps).
     static PENDING_LAUNCH_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -597,6 +623,29 @@ mod imp {
             return orig_fn(creator, source_node, target_ui_obj);
         };
 
+        // Check whether `vise_core.dll` (`phone_grid_v1`) is loaded. When VISE is present
+        // and the user has no explicit organizer overrides (custom order / hidden apps /
+        // explicit page assignments), pass straight through with ZERO hook interference so
+        // VISE's native 4x4 multi-page grid + custom apps (PandaMart, PandaKea, TRAP, 911)
+        // render and launch 100% natively!
+        let vise_active = detect_vise_core();
+        let defer_to_vise = {
+            let st = STATE.lock();
+            should_defer_to_vise(vise_active, &st.config)
+        };
+        DEFERRING_TO_VISE.store(defer_to_vise, Ordering::Release);
+        if defer_to_vise {
+            if !LOGGED_VISE_DEFER.swap(true, Ordering::AcqRel) {
+                viper::log!(
+                    "phone-app-organizer: VISE (vise_core.dll) detected — deferring to VISE phone_grid_v1 (pass-through mode; configure custom order or hide apps in Mod Menu to override)"
+                );
+            }
+            ACTIVE_SLOT_COUNT.store(0, Ordering::Release);
+            PENDING_LAUNCH_ACTIVE.store(false, Ordering::Release);
+            ON_HOME_SCREEN.store(false, Ordering::Release);
+            return orig_fn(creator, source_node, target_ui_obj);
+        }
+
         // Guard against nested refresh re-entrancy.
         if IN_CAPTURE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -626,7 +675,8 @@ mod imp {
             let incoming: Vec<IncomingTile> = buffered.iter().map(|t| t.incoming).collect();
             let resolution = {
                 let mut st = STATE.lock();
-                let res = resolve_layout_for_page(&incoming, &st.config, st.active_page);
+                let res =
+                    resolve_layout_for_page_with_vise(&incoming, &st.config, st.active_page, vise_active);
                 st.active_page = res.active_page;
                 st.page_count = res.page_count;
                 st.page_counts = res.page_counts.clone();
@@ -780,6 +830,7 @@ mod imp {
         let orig_fn: unsafe extern "win64" fn(usize, u32, usize) = core::mem::transmute(orig);
 
         if ACTIVE.load(Ordering::Acquire)
+            && !DEFERRING_TO_VISE.load(Ordering::Acquire)
             && (channel_hash == CHANNEL_CELLPHONE_CI || channel_hash == CHANNEL_CELLPHONE_CS)
             && is_valid_ptr(event_ptr)
         {
@@ -935,6 +986,10 @@ mod imp {
             }
         }
 
+        let vise = detect_vise_core();
+        if vise {
+            parts.push(String::from("vise:detected"));
+        }
         parts.push(if can_notify {
             String::from("notify:ok")
         } else {
